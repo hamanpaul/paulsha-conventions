@@ -43,7 +43,7 @@ policy_version: 1.0.19
 - [ ] 測試全綠（本 repo: `python3 -m pytest -q`）
 - [ ] `python3 -m policy_check --repo .` 無任何 failure
 - [ ] 已執行本 repo 擁有的 canonical `preflight-ci` skill（其核心為 `policy-preflight`），且全部 selected gates 通過
-- [ ] R-17：PR body 若引用 issue（`#N`），必須是 closing-keyword 形式（`Closes/Fixes/Resolves #N`）；只引用不關閉時上 `policy-exempt:issue-link`
+- [ ] R-17（advisory）：PR 要關閉的 issue 以 closing-keyword 形式引用（`Closes/Fixes/Resolves #N`）；只引用不關閉時直接寫 `#N`，不需 label（WARN 不擋 merge，`policy-exempt:issue-link` 仍可用）
 - [ ] R-18：code 有變動時已評估並（如需要）同步 `README.md` / `docs/**`，或上 `policy-exempt:docs-sync`
 - [ ] R-19：repo 有 `tests/` 時，CI workflow 有實際執行測試（pytest 等）；新增測試套件而 CI 未涵蓋時同步補上
 - [ ] R-21：所有 tier 皆會掃描；`shareable` 命中一律失敗，其他 tier 依 repository visibility 分級（public/unknown 的結構或憑證命中失敗，marker-only 與 private/internal 命中警告）；合法引用上 `secret_scan.allow` 或命中時上 `policy-exempt:secret-scan` 並附理由
@@ -74,7 +74,7 @@ policy_version: 1.0.19
 - `policy-exempt:branch-name` — R-12 分支來源規則
 - `policy-exempt:agent-files` — R-13 agent convention files 存在
 - `policy-exempt:cli-help` — R-16 CLI help 同步
-- `policy-exempt:issue-link` — R-17 PR body issue 參照需 closing-keyword 形式
+- `policy-exempt:issue-link` — R-17 PR body issue 參照的 closing-keyword 提醒（advisory，非必要）
 - `policy-exempt:docs-sync` — R-18 code 變動需同步 README/docs
 - `policy-exempt:ci-tests` — R-19 repo 有測試則 CI 必須執行
 - `policy-exempt:secret-scan` — R-21 visibility-aware 機密掃描

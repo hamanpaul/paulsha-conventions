@@ -81,7 +81,7 @@ This repository **dog-foods its own policy** (`profile: flat`; `policy_version` 
 | R-14 | agent-files single-source integrity (config-gated) | `copy` (default): the four files' `policy_version` disagrees with `.project-policy.yml`; `symlink`: a mirror file is not a symlink / does not resolve to `CLAUDE.md` / the canonical file is itself a symlink | — |
 | R-15 | caller workflow pins by tag / SHA (this repo's policy-check dual-pinning path additionally requires a full 40-char SHA) | `uses:` points at a branch ref (`@main`, `@develop`) or has no ref | — |
 | R-16 | CLI help in sync with docs | commands declared in `.project-policy.yml.cli` produce help output that differs from the marker block | `policy-exempt:cli-help` |
-| R-17 | PR ↔ issue link | PR body contains `#N` but not in closing-keyword form (`Closes` / `Fixes` / `Resolves #N`) | `policy-exempt:issue-link` |
+| R-17 | PR ↔ issue link | PR body contains `#N` but not in closing-keyword form (`Closes` / `Fixes` / `Resolves #N`) (**WARN**, does not block merge; a reference-only PR needs no change and no label) | `policy-exempt:issue-link` |
 | R-18 | docs / README track code changes | code_paths changed but `README.md` / `docs/**` was not updated (**WARN**, does not block merge) | `policy-exempt:docs-sync` |
 | R-19 | repo has tests ⇒ CI runs them | parsed `jobs.*.steps[].run` has no actual test command; comments/install lines do not count, conditional hits WARN, malformed YAML falls back with WARN, and `r19.strict: true` promotes these warnings to FAIL | `policy-exempt:ci-tests` |
 | R-20 | workflow policy_version in sync | the literal `policy_version` / `POLICY_VERSION` declared in a workflow disagrees with `.project-policy.yml` | — |
@@ -94,6 +94,8 @@ This repository **dog-foods its own policy** (`profile: flat`; `policy_version` 
 | R-27 | diagnostic code doc coverage (opt-in, OD-06) | when a repo declares `diagnostic_codes`: a code printed by the declared extract command has no doc entry with non-empty meaning and action in the declared docs, the command fails, or the config is invalid | — |
 
 **Exemption label allowlist**: the `policy-exempt:*` / `skip-changelog` / `wip` labels listed above are the complete set of usable exemption labels; the gate honors only these — anything else counts as un-exempted.
+
+Why each rule blocks, only advises, or was downgraded — with the observed noise — is recorded in [`docs/rule-disposition.md`](docs/rule-disposition.md).
 
 ### Branch-source contract (R-12)
 
@@ -623,7 +625,7 @@ The license follows the repository owner's preference; see the `LICENSE` file at
 | R-14 | Agent files 單一真檔完整性（config-gated） | `copy`（預設）：四檔 `policy_version` 與 `.project-policy.yml` 不符；`symlink`：鏡像檔非 symlink／未 resolve 到 `CLAUDE.md`／canonical 自身為 symlink | — |
 | R-15 | Caller workflow 用 tag / SHA 鎖定（本 repo 的 policy-check dual-pinning path 另要求完整 40 字元 SHA） | `uses:` 指向 branch ref（`@main`、`@develop`）或無 ref | — |
 | R-16 | CLI help 與 docs 同步 | `.project-policy.yml.cli` 宣告項目，實跑 help 輸出與 marker 區塊不一致 | `policy-exempt:cli-help` |
-| R-17 | PR↔issue 連結 | PR body 出現 `#N` 但非 closing-keyword（`Closes`/`Fixes`/`Resolves #N`）形式 | `policy-exempt:issue-link` |
+| R-17 | PR↔issue 連結 | PR body 出現 `#N` 但非 closing-keyword（`Closes`/`Fixes`/`Resolves #N`）形式（**WARN**，不擋 merge；只引用不關閉的 PR 不需改寫，也不需 label） | `policy-exempt:issue-link` |
 | R-18 | docs/README 對齊 code 變動 | code_paths 有變動但 `README.md` / `docs/**` 未同步（**WARN**，不擋 merge） | `policy-exempt:docs-sync` |
 | R-19 | repo 有測試則 CI 必須執行 | 結構化解析 `jobs.*.steps[].run` 後沒有實際測試指令；註解／安裝行不算，條件式命中 WARN，YAML 解析失敗回退並 WARN，`r19.strict: true` 將這些 WARN 提升為 FAIL | `policy-exempt:ci-tests` |
 | R-20 | Workflow policy_version 與 config 同步 | workflow 內宣告的 `policy_version` / `POLICY_VERSION` 字面值與 `.project-policy.yml` 的 `policy_version` 不一致 | — |
@@ -636,6 +638,8 @@ The license follows the repository owner's preference; see the `LICENSE` file at
 | R-27 | 診斷碼文件說明覆蓋（opt-in，OD-06） | repo 宣告 `diagnostic_codes` 時：抽取指令印出的碼在宣告文件中缺少非空的意義或處置、抽取指令執行失敗、或設定不合規 | — |
 
 **Exemption Labels 白名單**：上表所列 `policy-exempt:*` / `skip-changelog` / `wip` 即所有可用豁免 label；gate 只認這些，其他一律視同未豁免。
+
+每條規則為何阻擋、只提醒或已降級，以及觀察到的噪音，見 [`docs/rule-disposition.md`](docs/rule-disposition.md)。
 
 ### 分支來源契約（R-12）
 
