@@ -382,3 +382,51 @@ def test_engine_checkout_does_not_make_the_tree_dirty(repo):
 def test_dirty_tree_is_not_reported_as_the_commit(repo):
     (repo / "new.txt").write_text("x", encoding="utf-8")
     assert pr_context.tested_revision(repo).endswith("+ uncommitted changes")
+
+
+# --- 本機關卡 -------------------------------------------------------------------
+
+def _r09(repo: Path, capsys, *extra: str) -> tuple[int, str]:
+    code = cli.main(["--repo", str(repo), "--only", "R-09", "--worktree", *extra])
+    return code, capsys.readouterr().out
+
+
+@pytest.mark.parametrize("stage", ["untracked", "staged", "committed"])
+def test_worktree_sees_a_code_change_at_every_stage(repo, capsys, stage):
+    _git(repo, "checkout", "-qb", "feature/x")
+    assert _r09(repo, capsys)[0] == 0
+    (repo / "pkg").mkdir()
+    (repo / "pkg" / "a.py").write_text("x = 1\n", encoding="utf-8")
+    if stage != "untracked":
+        _git(repo, "add", ".")
+    if stage == "committed":
+        _git(repo, "commit", "-qm", "code")
+    code, out = _r09(repo, capsys)
+    assert code == 1 and "R-09 — fail" in out
+    assert "PR context: local working tree against origin/main" in out
+
+    (repo / "changelog.d").mkdir()
+    (repo / "changelog.d" / "1-x.md").write_text("---\ntype: fix\n---\nx\n", encoding="utf-8")
+    assert _r09(repo, capsys)[0] == 0
+
+
+def test_worktree_ignores_what_only_the_base_changed(repo, capsys):
+    _git(repo, "checkout", "-qb", "feature/x")
+    _git(repo, "checkout", "-q", "main")
+    (repo / "theirs.py").write_text("x = 1\n", encoding="utf-8")
+    _git(repo, "add", ".")
+    _git(repo, "commit", "-qm", "theirs")
+    _git(repo, "update-ref", "refs/remotes/origin/main", "main")
+    _git(repo, "checkout", "-q", "feature/x")
+    assert _r09(repo, capsys)[0] == 0
+
+
+def test_worktree_without_a_base_is_not_a_pass(repo, capsys):
+    _git(repo, "update-ref", "-d", "refs/remotes/origin/main")
+    code, out = _r09(repo, capsys)
+    assert code == 0 and "R-09 — warn" in out and "not evaluated" in out
+
+
+def test_worktree_conflicts_with_a_pr_event(repo, monkeypatch, capsys):
+    _event(repo, monkeypatch)
+    assert _r09(repo, capsys)[0] == 2

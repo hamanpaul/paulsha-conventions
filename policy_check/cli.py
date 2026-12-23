@@ -36,12 +36,23 @@ def build_context(
     cli_context = any((title, base_arg, head_arg, args.pr_body))
     body = args.pr_body if cli_context else None
     base_ref = _first_known(pr_meta.get("pr_base_ref"), base_arg)
+    worktree = getattr(args, "worktree", False)
+    if worktree and pr_meta.get("provider"):
+        raise cfg.ConfigError("--worktree is for local runs and conflicts with a PR event")
+    if worktree and base_ref is None:
+        base_ref = prc.default_base(repo_root)
     base_sha = pr_meta.get("pr_base_sha")
     repo_visibility = (
         pr_meta.get("repo_visibility")
         or args.repo_visibility
         or "unknown"
     )
+    if worktree:
+        changed = prc.worktree_changes(base_ref, repo_root)
+        known, changed = changed is not None, changed or []
+    else:
+        changed = prc.changed_files(base_ref, repo_root, base_sha)
+        known = prc.changes_known(base_ref, repo_root, base_sha, pr_meta.get("pr_head_sha"))
     if pr_meta.get("pr_labels") is not None:
         labels = pr_meta["pr_labels"]
         labels_source = pr_meta.get("labels_source") or "provider metadata"
@@ -60,10 +71,8 @@ def build_context(
         pr_base_ref=base_ref,
         pr_head_ref=_first_known(pr_meta.get("pr_head_ref"), head_arg),
         repo_visibility=repo_visibility,
-        changed_files=prc.changed_files(base_ref, repo_root, base_sha),
-        changes_known=prc.changes_known(
-            base_ref, repo_root, base_sha, pr_meta.get("pr_head_sha")
-        ),
+        changed_files=changed,
+        changes_known=known,
         latest_tag=prc.latest_tag(repo_root),
         provider=pr_meta.get("provider"),
         pr_head_sha=pr_meta.get("pr_head_sha"),
@@ -71,6 +80,7 @@ def build_context(
         context_source=(
             pr_meta.get("context_source")
             if pr_meta.get("provider")
+            else f"local working tree against origin/{base_ref}" if worktree
             else ("command line" if cli_context else "none")
         ) or "provider metadata",
         labels_source=labels_source,
@@ -111,6 +121,12 @@ def main(argv: list[str] | None = None) -> int:
         "--repo-visibility",
         choices=["public", "private", "internal", "unknown"],
         default=None,
+    )
+    p.add_argument(
+        "--worktree",
+        action="store_true",
+        help="Local hooks: judge all changes since the base branch, including "
+        "uncommitted and untracked files",
     )
     p.add_argument("--only", default=None, help="Comma-separated rule IDs (e.g. R-01,R-09)")
     p.add_argument(

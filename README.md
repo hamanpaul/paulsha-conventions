@@ -338,6 +338,11 @@ files, and the report names the part of each that needs the PR's commits. A bare
 therefore does not predict the CI verdict; use the preflight below for that. The report header names the tested
 revision and where the PR context and labels came from.
 
+For an agent Stop hook or a pre-commit hook, add `--worktree`. It compares against the
+fork point from `origin`'s default branch (or `--pr-base-ref`) and includes uncommitted
+and untracked files, so R-09, R-18, and R-21 catch a problem before the commit exists or
+is pushed. PR title, body, and branch rules stay not evaluated; CI remains the authority.
+
 #### 2. Local/offline preflight
 
 `policy-preflight` runs the policy gate and the repository-owned validation/test
@@ -621,7 +626,7 @@ usage: policy-check [-h] [--repo REPO] [--pr-title PR_TITLE]
                     [--pr-body PR_BODY] [--pr-labels PR_LABELS]
                     [--pr-base-ref PR_BASE_REF] [--pr-head-ref PR_HEAD_REF]
                     [--repo-visibility {public,private,internal,unknown}]
-                    [--only ONLY] [--project-config PATH]
+                    [--worktree] [--only ONLY] [--project-config PATH]
                     [--engine-version X.Y.Z]
 
 options:
@@ -634,6 +639,8 @@ options:
   --pr-base-ref PR_BASE_REF
   --pr-head-ref PR_HEAD_REF
   --repo-visibility {public,private,internal,unknown}
+  --worktree            Local hooks: judge all changes since the base branch,
+                        including uncommitted and untracked files
   --only ONLY           Comma-separated rule IDs (e.g. R-01,R-09)
   --project-config PATH
                         Manifest for a repository that has none of its own
@@ -1035,6 +1042,10 @@ R-17、R-18）回報 `skip`，計入 `skip (not evaluated)`，不會算進 `pass
 仍會檢查目前的檔案，報告另列出各自需要 PR commits 才看得到的部分。因此裸跑結果不能
 預測 CI verdict，要預測請用下方的 preflight。報告抬頭會列出被測 revision，以及
 PR context 與 labels 的來源。
+
+agent 的 Stop hook 或 pre-commit hook 請加 `--worktree`：以 `origin` 預設分支（或
+`--pr-base-ref`）的分岔點計算變更，並納入未 commit 與未追蹤的檔案，讓 R-09、R-18、R-21
+在 commit 或 push 之前就能發現問題。PR 標題、內文與分支規則仍列為未評估，最終仍以 CI 為準。
 
 #### 2. 本地／離線 Preflight
 

@@ -36,6 +36,19 @@ NOT evaluated 行列出 rule id 與未評估的部分；有 PR context 卻缺該
 - **WHEN** GitLab 標示 MR description 已截斷，且可見部分沒有未勾選項目
 - **THEN** R-11 回報 WARN 並說明其餘未評估，不回報 pass
 
+### Requirement: 本機關卡可納入未 commit 的變更
+`--worktree` SHALL 以 `origin/<base>` 與 `HEAD` 的分岔點計算變更集，並納入未 commit 與
+未追蹤（但未被 ignore）的檔案；未指定 base 時使用 `origin` 的預設分支。PR 標題、內文與
+head 分支 MUST 維持未評估。與 provider 的 PR event 併用時 MUST 報錯。
+
+#### Scenario: 改了 code 尚未 commit
+- **WHEN** 工作樹有未 commit 的 code 變更、沒有 changelog fragment，並以 `--worktree` 執行
+- **THEN** R-09 回報 FAIL；加入未追蹤的 fragment 後回報 PASS
+
+#### Scenario: 找不到 base
+- **WHEN** repo 沒有 `origin/<base>`
+- **THEN** R-09 回報 WARN 並說明未評估，不回報 pass
+
 ### Requirement: verdict 必須出現在 log
 完整報告 MUST 印到 stdout；存在 `GITHUB_STEP_SUMMARY` 時 SHALL 另外寫入同一份內容。
 在 GitHub Actions 中，每條 FAIL MUST 產生一則含 rule id 的 error annotation，且報告

@@ -125,6 +125,33 @@ def changed_files(
     return [l.strip() for l in out.splitlines() if l.strip()]
 
 
+def default_base(repo_root: Path) -> str:
+    """origin 的預設分支名；clone 沒有記錄時用 main。"""
+    result = subprocess.run(
+        ["git", "-C", str(repo_root), "symbolic-ref", "--quiet", "--short",
+         "refs/remotes/origin/HEAD"],
+        capture_output=True, text=True, check=False,
+    )
+    return result.stdout.strip().removeprefix("origin/") or "main"
+
+
+def worktree_changes(base_ref: str, repo_root: Path) -> list[str] | None:
+    """相對 `origin/<base_ref>` 分岔點的變更，含未 commit 與未追蹤檔；算不出來回 None。"""
+    def _lines(*args: str) -> list[str]:
+        out = subprocess.check_output(
+            ["git", "-C", str(repo_root), *args], text=True, stderr=subprocess.DEVNULL
+        )
+        return [line.strip() for line in out.splitlines() if line.strip()]
+
+    try:
+        fork = _lines("merge-base", f"origin/{base_ref}", "HEAD")[0]
+        changed = _lines("diff", "--name-only", fork)
+        untracked = _lines("ls-files", "--others", "--exclude-standard", "--full-name")
+    except (OSError, IndexError, subprocess.CalledProcessError):
+        return None
+    return sorted({*changed, *untracked})
+
+
 def tested_revision(repo_root: Path) -> str:
     """被測 revision；工作樹有未提交變更時註明，避免把結果誤認成該 commit 的結果。"""
     def _git(*args: str) -> str | None:
