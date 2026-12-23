@@ -5,6 +5,22 @@
 格式基於 [Keep a Changelog 1.1.0](https://keepachangelog.com/zh-TW/1.1.0/)，
 本專案遵循 hamanpaul project policy v1.0.4。
 
+## [1.0.20] - 2026-12-23
+
+### Added
+- 新增 opt-in 的 Rust cargo 快取範本 `examples/workflows/rust-tests.yml` 與說明 `docs/rust-ci-cache.md`：`Swatinem/rust-cache` 釘完整 commit SHA、只有 main 寫入、Windows 預設只快取 registry、還原後檢查磁碟餘量，並說明 key 涵蓋範圍、供應鏈責任與前後對照的量測步驟。實際節省幅度尚未量測
+- 既有 `preflight-ci`／runtime selector 支援外部選擇引擎：`--conventions-version` 單次指定版本（與 manifest pin 不同時於 selection 行與末行明示 override，不改動 repo 或全域狀態）、依 manifest／workflow／GitLab include 自動識別來源並交由該 distribution 自己的 launcher 執行（衝突、矛盾或未安裝時報錯，不靜默切換）、`--fetch-engine` 明確授權後以 release tag 對應的完整 SHA 建立依 host 分隔的驗證快取（可離線重用、偵測 tag 移動），以及以 `--project-config` 或內建最小設定檢查未導入 conventions 的 repo（R-08／R-13／R-14 回報 not evaluated）。每次執行印出來源、精確版本、artifact 與選擇依據；目標 repo 的宣告不再能讓本機下載並執行其他來源的引擎；快取引擎改以自身 checkout 的版本通過版本閘，不受直譯器內另一版 policy-check 影響；R-08 在 `conventions_engine.mode: pip` 下接受 GitLab 多層 group。另：editable 與本機目錄安裝不視為 release；每次執行印出 `revision:`，並註明未 commit 的變更不在 PR diff 內；`--pr` 要求本機 `HEAD` 包含該 PR 的 head commit 且屬於本 repo；source checkout 模式的 skill 拒絕 `--repo`；GitLab include 寫明的 host 納入來源比對
+- `policy_check --worktree`：供 Stop hook、pre-commit 等本機關卡使用，讓 R-09、R-18、R-21 以 base 分支的分岔點計算變更並納入未 commit 與未追蹤的檔案，因此 commit 前就能發現缺少 changelog fragment 或含機密的內容（R-21 另讀已 `git add` 的版本與新檔名）。R-22、R-24 不判定未 commit 的變更，以 WARN 註明；PR 標題、內文與分支名稱仍列為未評估
+
+### Changed
+- R-17 由 FAIL 降為 WARN：只引用、不關閉 issue 的 PR 不再被擋，也不再需要 `policy-exempt:issue-link`（label 仍可用）。新增 `docs/rule-disposition.md`，逐條記錄 R-01～R-27 的等級、依據、已觀察噪音與處置，並列出 #39 的待人決策與新規則審查準則
+
+### Fixed
+- R-19 以 basename 辨識帶路徑的 python 家族與 pytest（如 `.venv/bin/python -m pytest`、`.venv/Scripts/python.exe -m pytest`），下游不必再改寫有效的測試指令；帶路徑的安裝指令仍不算測試。`uv run pytest` 與 `bash -c "pytest"` 改報「不支援的形式、未確認測試執行」WARN（`r19.strict` 下 FAIL），與「沒有測試」分開。**行為變更**：引號內的 `;`、`&&` 不再被切成獨立指令，行尾 `\` 續接的多行視為同一指令。因此 `bash -c "a && pytest && b"`、`docker run … sh -c "a && pytest && b"` 這類原本 PASS 的寫法改為 WARN，`r19.strict: true` 的 repo 會 FAIL；`echo "a; pytest; b"` 與分行的 `pip install \` + `pytest` 不再誤判為通過
+- policy check 的三個可用性陷阱：沒有 PR context 時，需要它的規則改報 `skip (not evaluated)` 並另計筆數，不再混入 `pass`；只有部分需要 diff 的規則（R-21、R-22、R-24）在報告列出未評估的部分。**行為變更**：有 PR context 但 checkout 算不出 diff（shallow clone、缺 base、HEAD 不是該 PR）時，R-09、R-18、R-22、R-24 由 PASS 改為 WARN；GitLab MR 內文被截斷時 R-11、R-17 為 WARN。verdict 恆印 stdout（Step Summary 同一份內容），Actions log 另對每條 FAIL 發 annotation；reusable workflow 以獨立 step 重抓即時 labels，caller 範例加入 `edited`／`labeled`／`unlabeled` 觸發。報告抬頭標示被測 revision、PR context 與 labels 來源；preflight 的失敗摘要不再被 stderr 警告蓋掉規則名稱
+- R-21 補上轉 public 前的三個缺口：PR 中改掃 `base..head` 每個 commit 新增的內容、檔名與 commit 訊息（新增後又刪除仍 FAIL，訊息說明須改寫分支歷史），並以同一份 markers 檢查 commit 作者與 committer 身分（新 detector `identity`）；範圍算不出來時至少 WARN。UTF-16、Big5 等非 UTF-8 文字檔過去整檔略過，現在 tree 掃描也會讀，既有的這類檔案若含機密，升版後會開始命中；報告中的路徑若本身含命中內容則以 `***` 遮蔽。檔案內容的 credential 與 marker 改用 ASCII 字界，緊貼中文、沒有空白的 token 與緊貼英數字的中文 marker 過去不會命中，升版後會。`CLAUDE.md` 範本的語言規範不再具名雇主，雇主名稱列入 baseline markers，因此仍帶舊範本文字的下游升版後會命中（`shareable` FAIL、其他 public repo WARN），須一併同步範本。另新增唯讀 ops 工具 `python3 -m policy_check.publish_audit`，在 repo 轉 public 前稽核全部 ref 歷史、commit 身分、issue／PR／留言與 Actions 日誌，並逐項列出涵蓋狀態
+- 引擎向 git 讀取的內容改為一律屬於受檢 repo，且不會無聲漏看。**行為變更**：檔名含中文等非 ASCII 字元的 code、fragment 與文件過去被 R-09、R-18、R-22、R-24 略過，現在會判定，因此可能新出現 FAIL，也會消除「已加中文檔名的 fragment 卻被判缺少」的誤判；`--repo` 為子目錄時路徑相對於它；GitLab merged results pipeline 只判定該 MR 的變更；base commit 不在本機、merge-base 算不出來或 checkout 不是該 PR 時，R-22、R-24、R-25 改報 WARN 未評估，不再拿別的 commit 比對，獨立的 doc-drift action 則以 exit 2 結束；`origin/<base>` 優先於同名本機分支；ctags 執行失敗（例如 PATH 上是 exuberant-ctags）改為報錯，且不再讀取 `.ctags.d`；兩個 composite action 不再可能執行受檢 repo 自帶的 `policy_check`
+
 ## [1.0.19] - 2026-10-19
 
 ### Added
