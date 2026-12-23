@@ -5,6 +5,7 @@
 
 | policy_version | engine tag | engine SHA | 摘要 |
 |----------------|-----------|------------|------|
+| 1.0.20 | `v1.0.20` | `ac4ce62569c9186195ce53d7f63ed75b8bef3b86` | 判定可信度 batch：#84 未評估的規則改報 `skip (not evaluated)` 並另計、報告固定輸出；#96 R-21 掃 `base..head` 每個 commit 的內容、訊息與身分，新增 `policy_check.publish_audit`；#95 preflight 外部指定引擎版本與來源；#83 R-19 辨識帶路徑的 interpreter；#85 R-17 降為 WARN 並新增 `docs/rule-disposition.md`；#92 Rust cargo 快取範本（opt-in）；新增 `policy_check --worktree` 供本機關卡使用。升版後 R-21 命中會增加，非 ASCII 檔名開始受檢 |
 | 1.0.19 | `v1.0.19` | `2dcf2f815afeddc477c1cacc33df9beb06ae14fb` | R-27 診斷碼文件說明覆蓋規則（OD-06，opt-in） |
 | 1.0.18 | `v1.0.18` | `7539d5252159eac50e278ec2a3bcbc5189d396ab` | R-12 分支契約修復：明確 opt-in `branch_source.allowed_prefixes: [feature, fix]`，省略設定維持 feature-only；啟用前綴的 base 強制相同 worktree slug，非法設定與命名 fail-closed |
 | 1.0.17 | `v1.0.17` | `9e7fabbf0b5eea9ad933fa6798764b723934a0b7` | distribution-agnostic batch：#74 三項（identity-driven 測試與 release workflow 命名回流、install root 跟隨 manifest distribution_name）+ #77（smoke fixture R-21 自我豁免與 preflight 失敗摘要改善）；arc fork 同步至同版 |
