@@ -11,6 +11,7 @@ import pytest
 import yaml
 
 from policy_check import cli, config, engine_gate, preflight
+from policy_check import identity as ident
 from policy_check.rules.base import RuleContext, Status
 from policy_check.rules.r08_policy_config_schema import R08PolicyConfigSchema
 from policy_check.rules.r13_agent_files_exist import R13AgentFilesExist
@@ -676,3 +677,28 @@ def test_nested_groups_are_valid_where_r23_does_not_compare_them(tmp_path, mode,
     )
     context = RuleContext(tmp_path, "flat", "9.8.0", {})
     assert R08PolicyConfigSchema().check(context).status == status
+
+
+@pytest.mark.parametrize(("installed_repo", "usable"), [(None, True), ("grp/arc-conventions", False)])
+def test_installed_engine_must_belong_to_this_distribution(tmp_path, monkeypatch, installed_repo, usable):
+    """A checkout may run in an interpreter that has another distribution's same version."""
+    package = tmp_path / "site" / "policy_check"
+    shutil.copytree(Path(preflight.__file__).parent, package, ignore=shutil.ignore_patterns("__pycache__"))
+    if installed_repo:
+        data = package / "data" / "distribution.yml"
+        data.write_text(
+            data.read_text(encoding="utf-8").replace(ident.identity().engine_repo, installed_repo),
+            encoding="utf-8",
+        )
+    monkeypatch.setattr(preflight, "_installed_version", lambda: "9.8.1")
+    real = preflight._run_command
+
+    def isolated(argv, **options):
+        # Stand in for a second interpreter: same command, but its site-packages is ours.
+        code = f"import sys; sys.path.insert(0, {str(package.parent)!r}); " + argv[-1]
+        return real([*argv[:-1], code], **options)
+
+    monkeypatch.setattr(preflight, "_run_command", isolated)
+    version, found = preflight._installed_engine()
+    assert version == ("9.8.1" if usable else None)
+    assert found == ("9.8.1" if usable else f"9.8.1 from {installed_repo}")

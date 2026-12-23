@@ -470,6 +470,36 @@ def _installed_version() -> str | None:
         return None
 
 
+def _installed_engine() -> tuple[str | None, str]:
+    """(version, description) of the installed policy-check; version is None when it
+    is missing or belongs to another distribution.
+
+    This process may run from a source checkout while the interpreter has another
+    distribution's policy-check of the same version, so the version alone does not say
+    whose code would run. Ask the interpreter exactly the way `_run_policy` starts it.
+    """
+    installed = _installed_version()
+    if installed is None:
+        return None, "none"
+    try:
+        result = _run_command(
+            [
+                sys.executable, "-P", "-I", "-c",
+                "from policy_check.identity import identity; "
+                "print(identity().engine_repo, identity().remote_base)",
+            ],
+            cwd=Path(sys.prefix),
+            timeout=30,
+        )
+    except (OSError, UnicodeError, subprocess.TimeoutExpired):
+        return None, f"{installed} (unreadable)"
+    own = _identity()
+    if result.returncode == 0 and result.stdout.split() == [own.engine_repo, own.remote_base]:
+        return installed, installed
+    whose = result.stdout.split()[0] if result.stdout.strip() else "an unknown distribution"
+    return None, f"{installed} from {whose}"
+
+
 def _version_matches(installed: str | None, policy_version: str) -> bool:
     return installed is not None and _normalized_version(installed) == _normalized_version(
         policy_version
@@ -1010,12 +1040,12 @@ def _resolve_engine(
     if not isinstance(engine_config, dict):
         raise PreflightUsageError("conventions_engine must be a mapping")
     mode = engine_config.get("mode", "workflow")
-    installed = _installed_version()
+    installed, found = _installed_engine()
     if mode == "pip":
         if not _version_matches(installed, policy_version):
             raise PreflightGateError(
                 f"installed policy-check version mismatch: need {policy_version}, "
-                f"got {installed}; pass --conventions-version {policy_version} to use an "
+                f"got {found}; pass --conventions-version {policy_version} to use an "
                 "installed runtime of it, or --fetch-engine for a verified source checkout"
             )
         return _pip_engine(installed)
@@ -1076,7 +1106,7 @@ def _available_versions(engine_source: str | None, runtime_root: Path) -> list[s
     if engine_source:
         versions.add(_checkout_version(Path(engine_source).expanduser()) or "")
     else:
-        versions.add(re.sub(r"\.post(\d+)$", r"-fix.\1", _installed_version() or ""))
+        versions.add(re.sub(r"\.post(\d+)$", r"-fix.\1", _installed_engine()[0] or ""))
     return sorted(
         filter(runtime_manager.VERSION_RE.fullmatch, versions),
         key=runtime_manager._version_key,
@@ -1308,7 +1338,7 @@ def _selected_engine(
     source, version = request.source, request.version.version
     unusable = ""
     if source.own:
-        installed = _installed_version()
+        installed, _found = _installed_engine()
         if not args.engine_source and _version_matches(installed, version):
             return _pip_engine(installed)
         if runtime_manager.release_present(request.runtime_root, version):

@@ -649,3 +649,18 @@ def test_this_repository_has_no_tree_findings():
         config=cfg.load(ROOT), repo_visibility="public",
     ))
     assert result.status == Status.PASS, result.detail
+
+
+def test_symlink_is_scanned_as_committed_not_followed(repo, tmp_path):
+    outside = tmp_path / "outside.txt"
+    outside.write_text(f"{HOME}secret\n", encoding="utf-8")
+    (repo.root / "link").symlink_to("../outside.txt")
+    repo.commit("a link whose target only exists on this machine")
+    assert repo.check().status == Status.PASS
+
+    (repo.root / "link").unlink()
+    (repo.root / "link").symlink_to(f"{HOME}secret")
+    repo.commit("a link that names a home directory")
+    result = repo.check()
+    assert result.status == Status.FAIL
+    assert "link:1 structural" in result.detail.splitlines()

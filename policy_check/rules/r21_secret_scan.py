@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import os
 import subprocess
 from pathlib import Path
 from typing import Iterator
@@ -60,14 +61,23 @@ def _git_tracked_files(root: Path) -> list[str] | None:
 
 def _iter_files(
     root: Path, scanner: SecretScanner, changed: list[str]
-) -> Iterator[tuple[str, Path]]:
+) -> Iterator[tuple[str, bytes]]:
     tracked = _git_tracked_files(root)
     if tracked is None:
         tracked = [p.relative_to(root).as_posix() for p in root.rglob("*")]
     # --worktree 的變更集含尚未 git add 的新檔，那正是 commit 前最後能攔下的時機。
     for rel in dict.fromkeys([*tracked, *changed]):
-        if not scanner.skips(rel) and (root / rel).is_file():
-            yield rel, root / rel
+        path = root / rel
+        if scanner.skips(rel):
+            continue
+        try:
+            # commit 進去的是連結本身；跟著讀會掃到這台機器上的外部檔案，結果無法重現。
+            if path.is_symlink():
+                yield rel, os.fsencode(os.readlink(path))
+            elif path.is_file():
+                yield rel, path.read_bytes()
+        except OSError:
+            continue
 
 
 class _Findings:
@@ -166,11 +176,8 @@ class R21SecretScan:
 
         tree = _Findings(CONTENT_DETECTORS)
         unread = 0
-        for rel, path in _iter_files(ctx.repo_root, scanner, ctx.changed_files):
-            try:
-                hits = scanner.scan_bytes(path.read_bytes())
-            except OSError:
-                continue
+        for rel, content in _iter_files(ctx.repo_root, scanner, ctx.changed_files):
+            hits = scanner.scan_bytes(content)
             unread += hits is None
             for hit in hits or ():
                 tree.add(f"{scanner.redact(rel)}:{hit.line}", hit.detector)
