@@ -15,7 +15,7 @@
 使用者要新增三條規則並列入 policy：
 
 1. **PR↔issue 連結**：PR 若對應某 issue，需在 PR 註明；merge 時關閉該 issue，並於 issue 留下「fixed by 該 PR」的關聯。
-2. **repo 語言**：repo 屬 `hamanpaul` 或 `paulc-arc` → 所有 comment/PR 內容用 zh-tw；屬 arcadyan GitLab → 用 en_US。
+2. **repo 語言**：repo 屬 `hamanpaul` 或 `paulc-arc` → 所有 comment/PR 內容用 zh-tw；屬其他 git 主機（例如公司內部 GitLab）→ 用 en_US。
 3. **docs 對齊**：現行規則沒有「README 等文件需隨 PR 修改對齊」的要求（R-02 只查段落存在、R-16 只同步 CLI help marker、R-09 只管 CHANGELOG），補上此 gap。
 
 ## 2. 落點決策（hybrid）
@@ -48,7 +48,7 @@
 - **動工前**（軟性、不打斷）：新增「若任務對應某 issue，建議 `gh issue view <N>` 核對相關性、分支命名帶 id（`feature/<N>-<slug>`），開 PR 時寫 `Closes #N`；查無對應 issue 則照常往下做，不另開 issue、不停下來」。
 - **改 code 時**：新增「評估 README/docs 是否需隨本 PR 同步（R-18）」。
 - **完成任務前**：新增 R-17（issue 連結格式）、R-18（docs 對齊）、語言規範三項檢查。
-- **新增「語言規範」段**：`github.com/hamanpaul/*`、`github.com/paulc-arc/*` → zh-tw；arcadyan GitLab → en_US；涵蓋 PR 標題/內文與所有 comment。依 `git remote -v` 判斷。
+- **新增「語言規範」段**：`github.com/hamanpaul/*`、`github.com/paulc-arc/*` → zh-tw；其他 git 主機（例如公司內部 GitLab）→ en_US；涵蓋 PR 標題/內文與所有 comment。依 `git remote -v` 判斷。
 - **Exemption Labels 白名單**：新增 `policy-exempt:issue-link`（R-17）、`policy-exempt:docs-sync`（R-18）。
 - **policy_version / managed-by 標記**：更新為 1.0.1 / `@v1.0.1`。
 

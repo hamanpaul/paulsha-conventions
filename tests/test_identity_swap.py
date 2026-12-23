@@ -7,7 +7,7 @@ from policy_check import identity as ident
 GITLAB_ARC = {
     "canonical_org": "mcu",
     "engine_repo": "mcu/ti/arc-conventions",
-    "remote_base": "https://vcs-sw2.arcadyan.com.tw",
+    "remote_base": "https://gitlab.example.com",
     "distribution_name": "arc-conventions",
     "provider": "github",
 }
@@ -23,9 +23,9 @@ def gitlab_identity(monkeypatch):
 
 def test_remote_urls_follow_non_github_base(gitlab_identity):
     assert ident.identity().remote_urls() == {
-        "https://vcs-sw2.arcadyan.com.tw/mcu/ti/arc-conventions",
-        "ssh://git@vcs-sw2.arcadyan.com.tw/mcu/ti/arc-conventions",
-        "git@vcs-sw2.arcadyan.com.tw:mcu/ti/arc-conventions",
+        "https://gitlab.example.com/mcu/ti/arc-conventions",
+        "ssh://git@gitlab.example.com/mcu/ti/arc-conventions",
+        "git@gitlab.example.com:mcu/ti/arc-conventions",
     }
 
 

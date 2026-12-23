@@ -177,7 +177,7 @@
 ### Added
 - **R-17 PR↔issue 連結規則**：PR body 出現 `#N` 時必須使用 closing-keyword（`Closes`/`Fixes`/`Resolves #N`），讓 merge 自動關閉 issue 並於 issue timeline 留下 cross-reference；只引用不關閉時上 `policy-exempt:issue-link`（含 TDD 測試 `tests/test_rule_r17_pr_issue_link.py`）
 - **R-18 docs/README 對齊規則（WARN）**：`code_paths` 有變動但 `README.md` / `docs/**` 未同步時發出 advisory WARN（不擋 merge），可上 `policy-exempt:docs-sync` 豁免（含 TDD 測試 `tests/test_rule_r18_docs_sync.py`）
-- **語言規範 checklist**：repo 屬 `hamanpaul` / `paulc-arc` → PR 與所有 comment 用 zh-tw；arcadyan GitLab → en_US（依 `git remote` 判斷；checklist-only，不做引擎偵測）
+- **語言規範 checklist**：repo 屬 `hamanpaul` / `paulc-arc` → PR 與所有 comment 用 zh-tw；其他 git 主機（例如公司內部 GitLab）→ en_US（依 `git remote` 判斷；checklist-only，不做引擎偵測）
 - **R-01 ~ R-16 完整規則實作**（TDD 覆蓋 + fixtures）
   - R-01: README.md 存在性檢查
   - R-02: README.md 必備段落（Install / Usage / Version）

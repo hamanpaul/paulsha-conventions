@@ -1,51 +1,32 @@
 from __future__ import annotations
 
-import re
 import subprocess
-from fnmatch import fnmatch
 from pathlib import Path
+from typing import Iterator
 
-from policy_check.rules._secret_scan_config import resolve_markers
+from policy_check.rules._secret_scan import (
+    CONTENT_DETECTORS,
+    FileHistoryScan,
+    GitScanError,
+    ObjectReader,
+    SecretScanner,
+    git_output,
+    iter_file_versions,
+    list_commits,
+    parse_metadata,
+    printable,
+    shallow_boundary,
+)
 from policy_check.rules.base import RuleContext, RuleResult, Status
 from policy_check.rules.registry import register
 
-# 結構偵測器（恆開，寫死在 code）：個人絕對路徑、私鑰
-# IGNORECASE 還原原 _EMPLOYER_MARKERS 行為：大寫 username（/home/Paul/）與 /HOME/ 也須命中
-_STRUCTURAL = re.compile(r"/home/[a-z_][a-z0-9_-]*/", re.IGNORECASE)
-_PRIVATE_KEY = re.compile(r"-----BEGIN [A-Z ]*PRIVATE KEY-----")
-_AWS_ACCESS_KEY = re.compile(r"\b(?:AKIA|ASIA|A3T|AIDA|AGPA)[A-Z0-9]{16}\b")
-_GITHUB_TOKEN = re.compile(r"\b(?:gh[pousr]_[A-Za-z0-9_]{20,}|github_pat_[A-Za-z0-9_]{20,})\b")
-
-
-def _build_marker_re(tokens: set[str]) -> re.Pattern[str] | None:
-    """由 config-driven 的 marker tokens 組成單一不分大小寫的字界 regex。"""
-    if not tokens:
-        return None
-    alt = "|".join(re.escape(t) for t in sorted(tokens))
-    return re.compile(rf"\b({alt})\b", re.IGNORECASE)
-
-_SKIP_DIRS = {".git", "__pycache__", "node_modules", ".venv"}
-_BINARY_EXT = {".png", ".jpg", ".jpeg", ".gif", ".pdf", ".zip",
-               ".gz", ".bin", ".ico", ".woff", ".woff2"}
-
-_SELF_EXEMPT = (
-    "policy_check/rules/r21_secret_scan.py",
-    "policy_check/rules/_secret_scan_config.py",
-    "policy_check/data/secret_scan_defaults.yml",
-    "tests/test_rule_r21_secret_scan.py",
-    "tests/test_secret_scan_config.py",
-    "tests/fixtures/secret-scan/**",
+_DETAIL_LIMIT = 20
+_RANK = {Status.PASS: 0, Status.WARN: 1, Status.FAIL: 2}
+_REWRITE_NOTICE = (
+    "Deleting the file in a later commit is NOT enough: rewrite the branch history (or "
+    "re-create the PR from a clean branch), otherwise these commits land in the default "
+    "branch history and stay readable through refs/pull."
 )
-
-
-def _is_exempt(rel: str, allow: list[str]) -> bool:
-    for pat in (*_SELF_EXEMPT, *allow):
-        if fnmatch(rel, pat):
-            return True
-        base = pat[:-2] if pat.endswith("/**") else pat
-        if rel == base or rel.startswith(base.rstrip("/") + "/"):
-            return True
-    return False
 
 
 def _normalize_visibility(value) -> str:
@@ -71,30 +52,86 @@ def _git_tracked_files(root: Path) -> list[str] | None:
     try:
         result = subprocess.run(
             ["git", "-C", str(root), "ls-files", "-z"],
-            capture_output=True, text=True, check=True,
+            capture_output=True, check=True,
         )
     except (subprocess.CalledProcessError, FileNotFoundError):
         return None
-    if not result.stdout:
-        return None
-    return [f for f in result.stdout.split("\0") if f]
+    names = result.stdout.decode("utf-8", "surrogateescape")
+    return [name for name in names.split("\0") if name] or None
 
 
-def _iter_text_files(root: Path):
+def _iter_files(root: Path, scanner: SecretScanner) -> Iterator[tuple[str, Path]]:
     tracked = _git_tracked_files(root)
-    if tracked is not None:
-        candidates = (root / rel for rel in tracked)
-    else:
-        candidates = (p for p in root.rglob("*"))
-    for p in candidates:
-        if not p.is_file():
-            continue
-        rel_parts = p.relative_to(root).parts
-        if any(part in _SKIP_DIRS for part in rel_parts):
-            continue
-        if p.suffix.lower() in _BINARY_EXT:
-            continue
-        yield p
+    if tracked is None:
+        tracked = [p.relative_to(root).as_posix() for p in root.rglob("*")]
+    for rel in tracked:
+        if not scanner.skips(rel) and (root / rel).is_file():
+            yield rel, root / rel
+
+
+class _Findings:
+    """命中筆數全計，位置只留前幾筆；兩者都不含命中內容。"""
+
+    def __init__(self, detectors: tuple[str, ...]):
+        self.counts = dict.fromkeys(detectors, 0)
+        self.lines: list[str] = []
+
+    def add(self, where: str, detector: str) -> None:
+        self.counts[detector] += 1
+        if len(self.lines) < _DETAIL_LIMIT:
+            self.lines.append(f"{where} {detector}")
+
+    def __bool__(self) -> bool:
+        return any(self.counts.values())
+
+    def summary(self) -> str:
+        return ", ".join(f"{name}:{count}" for name, count in self.counts.items())
+
+
+def _resolve_commit(root: Path, revision: str) -> str | None:
+    try:
+        return git_output(
+            root, "rev-parse", "--verify", "-q", f"{revision}^{{commit}}"
+        ).decode("ascii").strip()
+    except GitScanError:
+        return None
+
+
+def _pr_commits(ctx: RuleContext) -> tuple[list[str], str, str]:
+    """PR 會帶進 base 的 commits，以及範圍的 base 與 head；算不出來時拋 GitScanError。"""
+    root = ctx.repo_root
+    candidates = [ctx.pr_base_sha] if ctx.pr_base_sha else []
+    if ctx.pr_base_ref:
+        candidates.append(f"refs/remotes/origin/{ctx.pr_base_ref}")
+    if not candidates:
+        raise GitScanError("the PR base is unknown")
+    base = next(filter(None, (_resolve_commit(root, c) for c in candidates)), None)
+    if base is None:
+        raise GitScanError("the PR base commit is not in this clone")
+    # CI checkout 的 HEAD 是平台合成的 merge commit，不屬於 PR；優先用 event 給的 head。
+    head = ctx.pr_head_sha and _resolve_commit(root, ctx.pr_head_sha)
+    head = head or _resolve_commit(root, "HEAD")
+    if not head:
+        raise GitScanError("the PR head commit is not in this clone")
+    commits = list_commits(root, head, f"^{base}")
+    if shallow_boundary(root).intersection(commits):
+        raise GitScanError("this is a shallow clone and the PR history is truncated")
+    return commits, base, head
+
+
+def _scan_commits(
+    ctx: RuleContext, scanner: SecretScanner, commits: list[str],
+    findings: _Findings, *, identities: bool,
+) -> None:
+    with ObjectReader(ctx.repo_root) as objects:
+        for commit in commits if identities else ():
+            people, _message = parse_metadata(objects.read(commit)[1])
+            roles = [p.role for p in people if scanner.has_marker(p.email)]
+            if roles:
+                findings.add(f"{commit[:12]} {'+'.join(roles)}", "identity")
+        history = iter_file_versions(ctx.repo_root, commits)
+        for hit in FileHistoryScan(objects, scanner).run(history):
+            findings.add(f"{hit.commit[:12]} {printable(hit.path)}:{hit.line}", hit.detector)
 
 
 @register
@@ -111,67 +148,69 @@ class R21SecretScan:
                 exempt_label=self.exempt_label,
             )
 
-        tier = (ctx.config or {}).get("tier")
         config = ctx.config or {}
-        allow = (config.get("secret_scan") or {}).get("allow", [])
-        marker_re = _build_marker_re(resolve_markers(config))
+        tier = config.get("tier")
         visibility = _normalize_visibility(ctx.repo_visibility)
-        hit_records: list[tuple[str, int, str]] = []
-        hit_counts: dict[str, int] = {"structural": 0, "credential": 0, "marker": 0}
+        scanner = SecretScanner(config)
 
-        def record_hit(rel: str, line_number: int, detector: str) -> None:
-            hit_counts[detector] += 1
-            if len(hit_records) < 20:
-                hit_records.append((rel, line_number, detector))
-
-        for path in _iter_text_files(ctx.repo_root):
-            rel = path.relative_to(ctx.repo_root).as_posix()
-            if _is_exempt(rel, allow):
-                continue
+        tree = _Findings(CONTENT_DETECTORS)
+        for rel, path in _iter_files(ctx.repo_root, scanner):
             try:
-                text = path.read_text(encoding="utf-8")
-            except (UnicodeDecodeError, OSError):
+                hits = scanner.scan_bytes(path.read_bytes())
+            except OSError:
                 continue
-            for ln, line in enumerate(text.splitlines(), 1):
-                if _STRUCTURAL.search(line) or _PRIVATE_KEY.search(line):
-                    record_hit(rel, ln, "structural")
-                if _AWS_ACCESS_KEY.search(line) or _GITHUB_TOKEN.search(line):
-                    record_hit(rel, ln, "credential")
-                if marker_re is not None and marker_re.search(line):
-                    record_hit(rel, ln, "marker")
-        if any(hit_counts.values()):
-            rank = {Status.PASS: 0, Status.WARN: 1, Status.FAIL: 2}
-            final_status = Status.PASS
-            if tier == "shareable":
-                final_status = Status.FAIL
-            else:
-                for detector in ("structural", "credential", "marker"):
-                    if hit_counts[detector] <= 0:
-                        continue
-                    candidate = _visibility_status(visibility, detector)
-                    if rank[candidate] > rank[final_status]:
-                        final_status = candidate
+            for hit in hits or ():
+                tree.add(f"{printable(rel)}:{hit.line}", hit.detector)
 
-            summary = ", ".join(
-                f"{k}:{hit_counts[k]}" for k in ("structural", "credential", "marker")
-            )
-            message = (
-                f"R-21 findings with tier={tier!r}, visibility={visibility!r}: {summary}."
-            )
-            if visibility == "unknown" and tier != "shareable":
-                message = (
-                    f"{message} visibility is unknown; apply least-privilege coupling."
+        # 雇主身分在私有的非 shareable repo 是正常狀態，不回報。
+        identities = tier == "shareable" or visibility in {"public", "unknown"}
+        history = _Findings((*CONTENT_DETECTORS, "identity"))
+        floor = Status.PASS
+        if ctx.has_pr_context:
+            try:
+                commits, base, head = _pr_commits(ctx)
+                _scan_commits(ctx, scanner, commits, history, identities=identities)
+                scope = f"{len(commits)} PR commit(s) in {base[:12]}..{head[:12]} scanned."
+                if ctx.pr_head_sha and head != ctx.pr_head_sha:
+                    floor = Status.WARN
+                    scope += (
+                        f" PR head {ctx.pr_head_sha[:12]} is not in this clone, so HEAD was "
+                        "scanned instead; the PR's own commits may differ."
+                    )
+            except GitScanError as exc:
+                floor = Status.WARN
+                scope = (
+                    f"PR commit range NOT evaluated: {exc}; content added and later deleted "
+                    "inside this PR would be missed. Fetch the full history (fetch-depth: 0)."
                 )
+        else:
+            scope = "PR commit range not evaluated (no PR context)."
+
+        terms = f"tier={tier!r}, visibility={visibility!r}"
+        if not tree and not history:
             return RuleResult(
                 rule_id=self.rule_id,
-                status=final_status,
-                message=message,
-                detail="\n".join(f"{r}:{ln} {detector}" for r, ln, detector in hit_records),
+                status=floor,
+                message=f"No R-21 confidentiality hits under {terms}. {scope}",
             )
+
+        status = floor
+        for findings in (tree, history):
+            for detector, count in findings.counts.items():
+                verdict = (
+                    Status.FAIL if tier == "shareable"
+                    else _visibility_status(visibility, detector)
+                )
+                if count and _RANK[verdict] > _RANK[status]:
+                    status = verdict
+        message = f"R-21 findings with {terms}: {tree.summary()}. {scope}"
+        if history:
+            message += f" Hits in PR commits: {history.summary()}. {_REWRITE_NOTICE}"
+        if visibility == "unknown" and tier != "shareable":
+            message += " visibility is unknown; apply least-privilege coupling."
         return RuleResult(
             rule_id=self.rule_id,
-            status=Status.PASS,
-            message=(
-                f"No R-21 confidentiality hits under tier={tier!r}, visibility={visibility!r}."
-            ),
+            status=status,
+            message=message,
+            detail="\n".join(tree.lines + history.lines),
         )

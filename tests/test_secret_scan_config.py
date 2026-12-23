@@ -4,6 +4,7 @@ from policy_check.rules._secret_scan_config import load_baseline, resolve_marker
 def test_baseline_loads_from_package_data():
     base = load_baseline()
     assert "bgw720" in base["markers"]
+    assert "arcadyan" in base["markers"]
     assert "broadcom" in base["public_names"]
 
 

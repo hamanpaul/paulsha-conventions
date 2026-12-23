@@ -46,7 +46,7 @@ policy_version: 1.0.19
 - [ ] R-17（advisory）：PR 要關閉的 issue 以 closing-keyword 形式引用（`Closes/Fixes/Resolves #N`）；只引用不關閉時直接寫 `#N`，不需 label（WARN 不擋 merge，`policy-exempt:issue-link` 仍可用）
 - [ ] R-18：code 有變動時已評估並（如需要）同步 `README.md` / `docs/**`，或上 `policy-exempt:docs-sync`
 - [ ] R-19：repo 有 `tests/` 時，CI workflow 有實際執行測試（pytest 等）；新增測試套件而 CI 未涵蓋時同步補上
-- [ ] R-21：所有 tier 皆會掃描；`shareable` 命中一律失敗，其他 tier 依 repository visibility 分級（public/unknown 的結構或憑證命中失敗，marker-only 與 private/internal 命中警告）；合法引用上 `secret_scan.allow` 或命中時上 `policy-exempt:secret-scan` 並附理由
+- [ ] R-21：所有 tier 皆會掃描；PR 會掃 base..head **每個 commit 新增的內容**與 commit 作者／committer email，後續 commit 刪檔不算修好，須改寫分支歷史；`shareable` 命中一律失敗，其他 tier 依 repository visibility 分級（public/unknown 的結構或憑證命中失敗，marker-only 與 private/internal 命中警告）；合法引用上 `secret_scan.allow` 或命中時上 `policy-exempt:secret-scan` 並附理由
 - [ ] R-22：docs 對本次刪改 code 產物的引用無懸空（CI 報「本次新破壞」FAIL、陳年 WARN），或上 `policy-exempt:doc-reference`
 - [ ] R-23：workflow 對引擎的 pin 版本與 `policy_version` 一致（tag `@vX.Y.Z`，或 SHA `@<sha>` + 尾註 `# vX.Y.Z`），或上 `policy-exempt:engine-pin`（`./` 在地引用或未設 `conventions_engine.repo` 時不適用）
 - [ ] R-24：repo 宣告 `moc` 時，本次變更已同步靜態脈絡（`moc.static`）與動態地圖（`moc.map` 無懸空、新產物已連結），或上 `policy-exempt:moc-alignment`（未宣告 `moc` 時不適用）
@@ -56,7 +56,7 @@ policy_version: 1.0.19
 ## 語言規範（PR / comment）
 依 repo 來源決定撰寫語言（用 `git remote -v` 判斷）：
 - `github.com/hamanpaul/*`、`github.com/paulc-arc/*` → 一律 **zh-tw**
-- arcadyan GitLab → 一律 **en_US**
+- 其他 git 主機（例如公司內部 GitLab）→ 一律 **en_US**
 
 涵蓋範圍：PR 標題、PR 內文、code review 與 issue 的所有 comment。本 repo 屬 `hamanpaul` → zh-tw。
 
