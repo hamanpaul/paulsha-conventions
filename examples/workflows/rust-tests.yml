@@ -1,0 +1,83 @@
+# Opt-in cargo cache for Rust repositories: copy to .github/workflows/ and adjust the
+# values marked "adjust". What the key covers, the Windows default, disk headroom, the
+# pin's update duty and how to measure the effect: docs/rust-ci-cache.md
+name: Tests
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: rust-tests-${{ github.event.pull_request.number || github.ref }}
+  # main is the only cache writer and a cancelled run saves nothing, so let it finish.
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
+env:
+  # adjust. Drop this (and the install step's arguments) if rust-toolchain.toml pins it.
+  RUST_TOOLCHAIN: "1.96.1"
+  CARGO_INCREMENTAL: "0"
+  # The test profile inherits from dev, so this covers `cargo test` as well.
+  CARGO_PROFILE_DEV_DEBUG: line-tables-only
+
+jobs:
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # adjust. Name the image version: `*-latest` moves without changing the key.
+          # Cache keys may not contain commas, so separate several features with spaces.
+          - os: ubuntu-24.04
+            features: test-support
+            cache-targets: true
+          # Registry only until target/ has been measured to pay off on Windows.
+          - os: windows-2025
+            features: test-support
+            cache-targets: false
+    runs-on: ${{ matrix.os }}
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+
+      # Before the cache step: the action hashes the toolchains it finds into the key.
+      - name: Install pinned toolchain
+        run: |
+          rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal
+          rustup default "$RUST_TOOLCHAIN"
+
+      - name: Restore cargo cache
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          # Matrix values are not in the built-in key; `shared-key` would drop this one.
+          key: ${{ matrix.os }}-${{ matrix.features }}
+          cache-targets: ${{ matrix.cache-targets }}
+          cache-workspace-crates: "false"
+          cache-bin: "false"
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+
+      - name: Check disk headroom after restore
+        env:
+          # adjust: a placeholder, set it to the peak a cold build needs in this repository.
+          MIN_FREE_GB: "10"
+        run: |
+          free_gb="$(df -Pk . | awk 'NR == 2 { print int($4 / 1048576) }')"
+          echo "free disk after cache restore: ${free_gb} GB"
+          if [ "$free_gb" -lt "$MIN_FREE_GB" ]; then
+            echo "::warning title=disk headroom::${free_gb} GB free after restore, wanted ${MIN_FREE_GB} GB"
+          fi
+
+      # Never conditional on cache-hit: the candidate commit is always built and tested.
+      - name: Run tests
+        env:
+          FEATURES: ${{ matrix.features }}
+        run: cargo test --workspace --locked --features "$FEATURES"
+
+      - name: Report disk after build
+        if: always()
+        run: df -h .
