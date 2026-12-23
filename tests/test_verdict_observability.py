@@ -410,6 +410,18 @@ def test_worktree_sees_a_code_change_at_every_stage(repo, capsys, stage):
     assert _r09(repo, capsys)[0] == 0
 
 
+def test_worktree_scans_a_new_file_before_git_add(repo, capsys):
+    _git(repo, "checkout", "-qb", "feature/x")
+    home = "/" + "home/someone/"  # 組字串，避免本 repo 自己的 R-21 命中
+    (repo / "notes.txt").write_text(f"see {home}x\n", encoding="utf-8")
+
+    assert cli.main(["--repo", str(repo), "--only", "R-21", "--worktree"]) == 1
+    assert "notes.txt:1 structural" in capsys.readouterr().out
+
+    (repo / ".gitignore").write_text("notes.txt\n", encoding="utf-8")
+    assert cli.main(["--repo", str(repo), "--only", "R-21", "--worktree"]) == 0
+
+
 def test_worktree_ignores_what_only_the_base_changed(repo, capsys):
     _git(repo, "checkout", "-qb", "feature/x")
     _git(repo, "checkout", "-q", "main")

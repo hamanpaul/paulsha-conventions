@@ -58,11 +58,14 @@ def _git_tracked_files(root: Path) -> list[str] | None:
     return [name for name in names.split("\0") if name] or None
 
 
-def _iter_files(root: Path, scanner: SecretScanner) -> Iterator[tuple[str, Path]]:
+def _iter_files(
+    root: Path, scanner: SecretScanner, changed: list[str]
+) -> Iterator[tuple[str, Path]]:
     tracked = _git_tracked_files(root)
     if tracked is None:
         tracked = [p.relative_to(root).as_posix() for p in root.rglob("*")]
-    for rel in tracked:
+    # --worktree 的變更集含尚未 git add 的新檔，那正是 commit 前最後能攔下的時機。
+    for rel in dict.fromkeys([*tracked, *changed]):
         if not scanner.skips(rel) and (root / rel).is_file():
             yield rel, root / rel
 
@@ -163,7 +166,7 @@ class R21SecretScan:
 
         tree = _Findings(CONTENT_DETECTORS)
         unread = 0
-        for rel, path in _iter_files(ctx.repo_root, scanner):
+        for rel, path in _iter_files(ctx.repo_root, scanner, ctx.changed_files):
             try:
                 hits = scanner.scan_bytes(path.read_bytes())
             except OSError:

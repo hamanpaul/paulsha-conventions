@@ -45,6 +45,10 @@ head 分支 MUST 維持未評估。與 provider 的 PR event 併用時 MUST 報�
 - **WHEN** 工作樹有未 commit 的 code 變更、沒有 changelog fragment，並以 `--worktree` 執行
 - **THEN** R-09 回報 FAIL；加入未追蹤的 fragment 後回報 PASS
 
+#### Scenario: 新檔尚未 git add 就含機密
+- **WHEN** 未追蹤且未被 ignore 的檔案含 R-21 會命中的內容，並以 `--worktree` 執行
+- **THEN** R-21 依判定矩陣回報該檔
+
 #### Scenario: 找不到 base
 - **WHEN** repo 沒有 `origin/<base>`
 - **THEN** R-09 回報 WARN 並說明未評估，不回報 pass
