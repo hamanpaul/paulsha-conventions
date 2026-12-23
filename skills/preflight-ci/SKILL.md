@@ -89,7 +89,8 @@ engine is a failure, never a substitute.
   URL), which must be one of the declared sources.
 - **Not installed**: run the install command the error prints, or add
   `--fetch-engine` to allow a verified checkout of the exact release tag. Nothing is fetched because a
-  target repository merely declares a source; name it with `--conventions-source`.
+  target repository merely declares a source; name it with `--conventions-source`,
+  as a full https URL unless that distribution is installed.
 - **Offline**: `--fetch-engine --offline` uses only what an earlier
   `--fetch-engine` run cached and otherwise fails.
 

@@ -10,7 +10,7 @@ import subprocess
 import sys
 import tempfile
 import time
-from dataclasses import dataclass, replace
+from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
 from typing import Any, Iterator, Mapping, Sequence
 from urllib.parse import urlsplit
@@ -1186,15 +1186,11 @@ def _engine_request(
             runtime_manager.delegate(
                 runtime, repo_root, source, pin, args, _launcher_arguments(args)
             )
-        if not (source.explicit and args.fetch_engine):
+        # A bare owner/repo does not say which host serves it. Assuming ours could
+        # fetch and execute a same-named repository somewhere else.
+        if not (source.explicit and args.fetch_engine and source.source.url):
             raise PreflightUsageError(
                 runtime_manager.missing_source_message(source, own, runtime_root)
-            )
-        if source.source.url is None:
-            base = str(own.url).removesuffix(f"/{own.repo}")
-            source = replace(
-                source,
-                source=replace(source.source, url=f"{base}/{source.source.repo}"),
             )
     elif explicit:
         runtime_root = runtime_manager.own_root(runtime_root, own)

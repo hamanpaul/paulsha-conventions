@@ -107,7 +107,8 @@ MUST NOT 被視為 PR 的一部分。base 原本就有的內容，以及 merge c
 
 ### Requirement: PR 範圍的 commit 身分必須比對機密標記
 有 PR context 時，R-21 MUST 以同一份 effective markers 比對範圍內每個 commit 原始物件的
-author 與 committer 姓名與 email，命中歸類為 `identity`。身分與 commit 訊息的比對 MUST
+author 與 committer 姓名與 email，命中歸類為 `identity`；commit 訊息裡 `Signed-off-by:`、
+`Co-authored-by:` 等署名行的 marker 命中亦為 `identity`，其他行仍為 `marker`。身分與 commit 訊息的比對 MUST
 將底線視為字界，以涵蓋 `user_company` 形式的帳號。mailmap MUST NOT 影響判定，且 MUST NOT
 為此新增另一份身分設定。
 
@@ -118,6 +119,10 @@ author 與 committer 姓名與 email，命中歸類為 `identity`。身分與 co
 #### Scenario: 私有的非 shareable repo 不回報身分
 - **WHEN** 非 shareable 且 visibility 為 `private` 或 `internal` 的 repo 有相同的 commit 身分，或 commit 訊息的署名含 marker
 - **THEN** R-21 不回報該命中
+
+#### Scenario: 私有 repo 的一般訊息仍回報 marker
+- **WHEN** 同一類 repo 的 commit 訊息在署名行以外含 marker
+- **THEN** R-21 依判定矩陣回報 WARN
 
 ### Requirement: 未掃描的 commit 範圍不得回報為通過
 R-21 在有 PR context 但 commit 範圍不完整時 MUST 至少回報 WARN 並說明原因，包括 base 或

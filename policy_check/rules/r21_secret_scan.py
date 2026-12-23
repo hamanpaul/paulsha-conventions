@@ -134,7 +134,7 @@ def _scan_commits(
     with ObjectReader(ctx.repo_root) as objects:
         for commit in commits:
             for place, detector in scanner.scan_metadata(objects.read(commit)[1]):
-                if identities or detector not in {"identity", "marker"}:
+                if identities or detector != "identity":
                     findings.add(f"{commit[:12]} {place}", detector)
         history = FileHistoryScan(ctx.repo_root, objects, scanner)
         for hit in history.run(iter_file_versions(ctx.repo_root, commits)):

@@ -393,7 +393,7 @@ repository decides, as before.
 | Option | Effect |
 |---|---|
 | `--conventions-version X.Y.Z` | Exact engine version for this run only. Order: this option, then the manifest's `policy_version`, then an error; the active release is never a default. |
-| `--conventions-source SOURCE` | Distribution to use: installed distribution name, `owner/repo`, or https URL. If the repository declares sources, it must name one of them; that also settles a conflict between them. |
+| `--conventions-source SOURCE` | Distribution to use: installed distribution name, `owner/repo`, or https URL (the URL is required to fetch a distribution that is not installed). If the repository declares sources, it must name one of them; that also settles a conflict between them. |
 | `--fetch-engine` | If the version is not installed, allow a verified source checkout of its release tag. With `--offline`, use only an earlier such checkout. |
 | `--project-config PATH` | Manifest for a repository that has none. An error if it has one. |
 
@@ -1087,7 +1087,7 @@ policy-preflight \
 | 選項 | 作用 |
 |---|---|
 | `--conventions-version X.Y.Z` | 只對該次執行指定精確引擎版本。順序：本選項、manifest 的 `policy_version`、報錯；active release 不會被當成預設。 |
-| `--conventions-source SOURCE` | 指定 distribution：已安裝的 distribution 名稱、`owner/repo` 或 https URL。repo 有宣告來源時須為其中之一；宣告互相衝突時亦以此擇一。 |
+| `--conventions-source SOURCE` | 指定 distribution：已安裝的 distribution 名稱、`owner/repo` 或 https URL（要取得未安裝的 distribution 時必須用 URL）。repo 有宣告來源時須為其中之一；宣告互相衝突時亦以此擇一。 |
 | `--fetch-engine` | 該版本未安裝時，允許使用其 release tag 的驗證後 source checkout。搭配 `--offline` 時只用先前取得的 checkout。 |
 | `--project-config PATH` | 給沒有 manifest 的 repo 使用的外部 manifest。repo 已有 manifest 時為錯誤。 |
 

@@ -2050,10 +2050,16 @@ def missing_engine_message(
 
 def missing_source_message(choice: SourceChoice, own: EngineSource, root: Path) -> str:
     source = choice.source
-    if choice.explicit:
+    if choice.explicit and source.url:
         remedy = (
             "Install its runtime bundle, or add --fetch-engine to use a verified "
             "source checkout of it"
+        )
+    elif choice.explicit:
+        remedy = (
+            "Install its runtime bundle. owner/repo does not say which host serves it, so "
+            "fetching needs the full URL: --conventions-source https://<host>/"
+            f"{source.repo} --fetch-engine"
         )
     else:
         remedy = (

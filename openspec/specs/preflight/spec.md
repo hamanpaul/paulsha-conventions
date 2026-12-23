@@ -192,7 +192,9 @@ preflight SHALL 以下列順序決定版本：`--conventions-version`、manifest
 沒有宣告時 SHALL 使用執行中 distribution 並註明。兩個以上不同來源，或引用含 CI 變數
 而無法判定時，未指定 `--conventions-source` MUST 報錯並列出證據，不得擇一；指定值為
 宣告的來源之一時 SHALL 採用它，不在宣告之中時 MUST 報錯。目標 repo 宣告執行中
-distribution 以外的來源時，宣告本身 MUST NOT 觸發 fetch 或執行該來源的程式碼。
+distribution 以外的來源時，宣告本身 MUST NOT 觸發 fetch 或執行該來源的程式碼。以
+`owner/repo` 指定的未安裝來源缺少 host，MUST 報錯並要求 https URL，不得沿用執行中
+distribution 的 host。
 
 #### Scenario: 明確版本與 pin 不同
 - **WHEN** repo pin 為 Y，使用者傳入 `--conventions-version X`

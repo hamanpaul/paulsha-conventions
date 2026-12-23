@@ -41,6 +41,7 @@ def pr_meta_from_event(event: dict) -> dict:
         "pr_head_ref": (pr.get("head") or {}).get("ref"),
         "repo_visibility": repo_visibility,
         "provider": "github" if has_pr else None,
+        # 不用 event 的 base.sha：base 前進後它比 merge ref 的 base 舊，diff 會混入別的 PR。
         "pr_base_sha": None,
         "pr_head_sha": (pr.get("head") or {}).get("sha"),
         "context_source": "GitHub pull_request event" if has_pr else "none",

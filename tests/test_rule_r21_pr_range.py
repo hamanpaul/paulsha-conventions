@@ -339,7 +339,7 @@ def test_commit_message_is_scanned(repo):
     result = repo.check()
     assert result.status == Status.FAIL
     assert result.detail.splitlines() == [
-        f"{sha[:12]} message:3 structural", f"{sha[:12]} message:5 marker",
+        f"{sha[:12]} message:3 structural", f"{sha[:12]} message:5 identity",
     ]
     _assert_redacted(result)
 
@@ -352,6 +352,15 @@ def test_message_signature_is_normal_in_a_private_work_repo_but_a_token_is_not(t
     assert repo.check(visibility="public").status == Status.WARN
     repo.commit(f"fix: y\n\n{TOKEN}")
     assert repo.check(visibility="private").status == Status.WARN
+
+
+def test_marker_in_an_ordinary_message_line_is_reported_in_a_private_repo(tmp_path):
+    repo = Repo(tmp_path / "repo", tier="work")
+    repo.drop_old_hit()
+    sha = repo.commit(f"fix: roll out to {EMPLOYER}")
+    result = repo.check(visibility="private")
+    assert result.status == Status.WARN
+    assert result.detail == f"{sha[:12]} message:1 marker"
 
 
 def test_range_detail_is_capped_but_counts_are_complete(repo):

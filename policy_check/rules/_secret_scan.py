@@ -18,6 +18,7 @@ _STRUCTURAL = re.compile(r"/home/[a-z_][a-z0-9_-]*/", re.IGNORECASE)
 _PRIVATE_KEY = re.compile(r"-----BEGIN [A-Z ]*PRIVATE KEY-----")
 _AWS_ACCESS_KEY = re.compile(r"\b(?:AKIA|ASIA|A3T|AIDA|AGPA)[A-Z0-9]{16}\b")
 _GITHUB_TOKEN = re.compile(r"\b(?:gh[pousr]_[A-Za-z0-9_]{20,}|github_pat_[A-Za-z0-9_]{20,})\b")
+_SIGN_OFF = re.compile(r"\s*[A-Za-z][A-Za-z-]*-by:\s", re.IGNORECASE)
 
 CONTENT_DETECTORS = ("structural", "credential", "marker")
 
@@ -136,9 +137,12 @@ class SecretScanner:
         people, message = parse_metadata(raw)
         roles = [p.role for p in people if self._identity_re.search(f"{p.name} {p.email}")]
         found = [("+".join(roles), "identity")] if roles else []
-        # 訊息裡的 Signed-off-by／Co-authored-by 也是身分，用同一個 regex。
-        hits = self.scan_lines(message.splitlines(), self._identity_re)
-        return found + [(f"message:{hit.line}", hit.detector) for hit in hits]
+        # 訊息裡的 Signed-off-by／Co-authored-by 也是身分；其他行的 marker 是一般內容。
+        lines = message.splitlines()
+        for hit in self.scan_lines(lines, self._identity_re):
+            signed = hit.detector == "marker" and _SIGN_OFF.match(lines[hit.line - 1])
+            found.append((f"message:{hit.line}", "identity" if signed else hit.detector))
+        return found
 
     def redact(self, name: str) -> str:
         """可放進報告的檔名或 ref 名：名稱本身就可能是命中內容。"""

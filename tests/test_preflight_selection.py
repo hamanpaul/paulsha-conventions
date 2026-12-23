@@ -651,6 +651,10 @@ def test_named_nested_gitlab_source_can_be_fetched(work):
     refused = work.cli(repo, "--conventions-source", ARC_URL)
     assert refused.returncode == 2
     assert "add --fetch-engine" in refused.stderr
+    # A path without a host is not resolved against the running distribution's host.
+    refused = work.cli(repo, "--fetch-engine", "--conventions-source", ARC["engine_repo"])
+    assert refused.returncode == 2
+    assert f"--conventions-source https://<host>/{ARC['engine_repo']}" in refused.stderr
     assert work.network_commands() == []
 
 
