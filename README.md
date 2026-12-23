@@ -85,7 +85,7 @@ This repository **dog-foods its own policy** (`profile: flat`; `policy_version` 
 | R-18 | docs / README track code changes | code_paths changed but `README.md` / `docs/**` was not updated (**WARN**, does not block merge) | `policy-exempt:docs-sync` |
 | R-19 | repo has tests ⇒ CI runs them | parsed `jobs.*.steps[].run` has no recognised test command; comments/install lines do not count, conditional hits WARN, a test command wrapped in a known launcher (`uv run pytest`) WARNs as an unsupported form, malformed YAML falls back with WARN, and `r19.strict: true` promotes these warnings to FAIL (see [recognised forms](#r-19-recognised-test-commands)) | `policy-exempt:ci-tests` |
 | R-20 | workflow policy_version in sync | the literal `policy_version` / `POLICY_VERSION` declared in a workflow disagrees with `.project-policy.yml` | — |
-| R-21 | visibility-aware secret scan | all tiers are scanned; `shareable` hits **FAIL**; for other tiers, public/unknown structural or credential hits **FAIL**, while marker-only and private/internal hits **WARN**; reports expose only relative `path:line`, detector class, and counts | `policy-exempt:secret-scan` |
+| R-21 | visibility-aware secret scan | all tiers are scanned: tracked files, plus in a PR everything each commit in `base..head` added and its author/committer email; `shareable` hits **FAIL**; for other tiers, public/unknown structural or credential hits **FAIL**, while marker-only, public/unknown identity, and private/internal content hits **WARN**; a PR range that cannot be computed **WARN**s; reports expose only short commit SHA, relative `path:line`, detector class, role, and counts | `policy-exempt:secret-scan` |
 | R-22 | docs have no dangling code references | a path / internal link / backtick symbol referenced inside the canonical doc scope (`doc_paths`) does not exist; symbols use a language-agnostic scoped identity (ctags `(language, kind, scope, name)` diff); newly introduced breakage **FAIL**, pre-existing dangling **WARN** | `policy-exempt:doc-reference` |
 | R-23 | engine pin matches policy_version | a workflow `uses:` pointing at `conventions_engine.repo` pins an engine version (tag `@vX.Y.Z`, or SHA `@<sha>` + trailing `# vX.Y.Z`) that disagrees with `.project-policy.yml`'s `policy_version` | `policy-exempt:engine-pin` |
 | R-24 | MOC aligned with this change | when a repo declares `moc`: `moc.static` out of sync (**WARN**) / `moc.map` has a dangling link (new breakage **FAIL**, pre-existing **WARN**) / an active openspec change・plan・spec is unlinked (**WARN**) | `policy-exempt:moc-alignment` |
@@ -116,6 +116,37 @@ used as a PR base. Invalid config and malformed enabled-prefix bases fail closed
 Issue IDs are recommended, not required. See the complete
 [contract and release/downstream migration](docs/branch-source-contract.md),
 including event-label precedence and local/CI parity.
+
+### PR history and the pre-publication audit (R-21)
+
+In a PR, R-21 scans what every commit in `base..head` added, not only the final
+tree, and compares each author and committer email with the same markers
+(baseline + `secret_scan.markers` − `secret_scan.public_names`). A file that was
+added and later deleted still fails: after the merge it stays in the default
+branch history and in `refs/pull`. Rewrite the branch history, or re-create the
+PR from a clean branch. Content that the base already had, and content that comes
+in by merging the base branch, is not reported. The scan needs the full history
+(`fetch-depth: 0` / `GIT_DEPTH: "0"`); without it R-21 warns instead of passing.
+
+R-21 cannot see what never went through a PR check. Before you change a
+repository from private to public, audit a fresh mirror clone:
+
+```bash
+git clone --mirror https://github.com/OWNER/REPO.git audit.git
+python3 -m policy_check.publish_audit --repo audit.git --github OWNER/REPO --max-runs 1000
+```
+
+It reads every ref's file history, commit and tag identities and messages, and,
+through `gh`, issue, PR, review and commit comments, release notes, and Actions
+logs. It prints one coverage row per surface: scanned, partially scanned, or NOT
+scanned, with the reason. Exit code 0 means no findings and nothing requested was
+left unscanned, 1 means findings, and 2 means incomplete coverage or a usage
+error. Matched values are never printed. Edit histories cannot be read through
+the API, so check those by hand in the web UI.
+
+> `policy_check.publish_audit` is a read-only ops tool, **not** an R-xx gate rule.
+> It uses the repository's own `secret_scan` settings; in a bare clone it reads
+> them from `HEAD`, or pass `--config`.
 
 ### Doc-alignment governance (three tiers)
 
@@ -645,7 +676,7 @@ The license follows the repository owner's preference; see the `LICENSE` file at
 | R-18 | docs/README 對齊 code 變動 | code_paths 有變動但 `README.md` / `docs/**` 未同步（**WARN**，不擋 merge） | `policy-exempt:docs-sync` |
 | R-19 | repo 有測試則 CI 必須執行 | 結構化解析 `jobs.*.steps[].run` 後沒有可辨識的測試指令；註解／安裝行不算，條件式命中 WARN，包在已知 launcher 內的測試指令（`uv run pytest`）以「不支援形式」WARN，YAML 解析失敗回退並 WARN，`r19.strict: true` 將這些 WARN 提升為 FAIL（見[可辨識形式](#r-19-可辨識的測試指令)） | `policy-exempt:ci-tests` |
 | R-20 | Workflow policy_version 與 config 同步 | workflow 內宣告的 `policy_version` / `POLICY_VERSION` 字面值與 `.project-policy.yml` 的 `policy_version` 不一致 | — |
-| R-21 | visibility-aware 機密掃描 | 所有 tier 都掃描；`shareable` 命中一律 **FAIL**；其他 tier 的 public/unknown 結構或憑證命中 **FAIL**，僅 marker 及 private/internal 命中 **WARN**；報告只揭露相對 `path:line`、detector 類別與筆數 | `policy-exempt:secret-scan` |
+| R-21 | visibility-aware 機密掃描 | 所有 tier 都掃描：git 追蹤的檔案，PR 中另含 `base..head` 每個 commit 新增的內容與其作者／committer email；`shareable` 命中一律 **FAIL**；其他 tier 的 public/unknown 結構或憑證命中 **FAIL**，僅 marker、public/unknown 的身分命中及 private/internal 的內容命中 **WARN**；PR 範圍算不出來時 **WARN**；報告只揭露短 commit SHA、相對 `path:line`、detector 類別、身分角色與筆數 | `policy-exempt:secret-scan` |
 | R-22 | docs 對 code 產物引用無懸空 | canonical doc scope（`doc_paths`，預設 `README.md` / `docs/**`）引用的路徑／內部連結／反引號 symbol 在 repo 不存在；symbol 改用**語言無關 scoped identity**（ctags `(language, kind, scope, name)` 差集，限定式 token 精準命中、結構化裸名 snake/Camel 多 scope 同名只 WARN、純單字不偵測以避免常見字誤報）；本次變更新破壞 **FAIL**、陳年懸空 **WARN**、無 diff context（本地）降 WARN；`openspec/**`・`docs/superpowers/**`・fixtures 內建排除 | `policy-exempt:doc-reference` |
 | R-23 | 引擎 pin 版本與 policy_version 對齊 | workflow `uses:` 指向 `conventions_engine.repo` 的引擎版本（tag `@vX.Y.Z` 或 SHA `@<sha>` + 尾註 `# vX.Y.Z`）與 `.project-policy.yml` 的 `policy_version` 不一致 **FAIL**；純 SHA 無註解 **WARN**；`./` 在地引用或未設 `conventions_engine.repo` 則 NA | `policy-exempt:engine-pin` |
 | R-24 | MOC 與本次變更對齊 | repo 宣告 `moc` 時：`moc.triggers` 命中但 `moc.static` 未同步（**WARN**）／`moc.map` 連結懸空（本次新破壞 **FAIL**、陳年 **WARN**）／active openspec change・plan・spec 未被連結（**WARN**，永不 FAIL）；orphan/freshness 改呼叫共用核心，受治理前綴**參數化**（預設沿用既有前綴）；未宣告 `moc` 則 NA | `policy-exempt:moc-alignment` |
@@ -665,6 +696,32 @@ Manifest 可用 `branch_source.allowed_prefixes: [feature, fix]` 正式啟用修
 兩類啟用的 base 都強制 `wt/<相同 slug>/<subtask>`，非法設定與 base 命名直接失敗；
 issue-id 只是建議，GitLab 的不適用行為不變。完整設定範本、label 優先序、
 preflight／CI 語意及升版流程見[分支契約與遷移](docs/branch-source-contract.md)。
+
+### PR 歷史與公開前稽核（R-21）
+
+在 PR 中，R-21 掃的是 `base..head` 每個 commit 新增的內容，不只最後的檔案樹；每個
+commit 的作者與 committer email 也以同一份 marker（baseline ＋ `secret_scan.markers`
+− `secret_scan.public_names`）比對。新增後又刪掉的檔案仍會失敗，因為合併後它會留在預設
+分支的歷史與 `refs/pull`；請改寫分支歷史，或從乾淨分支重開 PR。base 原本就有的內容，以及
+把 base 併進分支帶來的內容，都不會回報。這項掃描需要完整歷史（`fetch-depth: 0` /
+`GIT_DEPTH: "0"`），缺歷史時 R-21 會 WARN，不會當成通過。
+
+沒有經過 PR 檢查的內容，R-21 看不到。把 repo 從 private 改為 public 之前，請對新鮮的
+mirror clone 執行稽核：
+
+```bash
+git clone --mirror https://github.com/OWNER/REPO.git audit.git
+python3 -m policy_check.publish_audit --repo audit.git --github OWNER/REPO --max-runs 1000
+```
+
+它會讀所有 ref 的檔案歷史、commit 與 tag 的身分和訊息，並透過 `gh` 讀 issue、PR、
+review 與 commit 留言、release notes 和 Actions 日誌。每個範圍各印一列涵蓋狀態：
+scanned、partially scanned 或 NOT scanned，並附原因。exit code 0 表示沒有命中，且要求的
+範圍都已掃完；1 表示有命中；2 表示涵蓋不完整或用法錯誤。命中內容一律不印出。編輯紀錄無法
+透過 API 讀取，須在網頁上人工檢查。
+
+> `policy_check.publish_audit` 是唯讀 ops 工具，**非 R-xx gate 規則**。它沿用該 repo 自己的
+> `secret_scan` 設定；bare clone 會從 `HEAD` 讀取，也可用 `--config` 指定。
 
 ### Doc-alignment governance（三層）
 

@@ -1,7 +1,9 @@
 # secret-scan Specification
 
 ## Purpose
-TBD - created by archiving change 2026-06-14-account-visibility-and-secret-scan. Update Purpose after archive.
+定義 repo 內容 tier 與機密掃描（R-21）的契約：掃描範圍（現行檔案、PR 範圍內每個 commit
+新增的內容、commit 身分）、依 tier 與 visibility 的判定、標記清單來源與輸出遮蔽，以及把
+repo 從 private 改為 public 之前使用的唯讀稽核工具。
 ## Requirements
 ### Requirement: 納管 repo 必須宣告內容 tier
 每個由 `paulsha-conventions` 納管的 repo MUST 在 `.paul-project.yml` 宣告 `tier`，值為 `shareable`、`work` 或 `personal` 之一。tier 表達該 repo 內容的預期可見性等級，是機密掃描規則用來決定強制程度的輸入。
@@ -16,18 +18,18 @@ TBD - created by archiving change 2026-06-14-account-visibility-and-secret-scan.
 
 ### Requirement: shareable repo 不得含雇主機敏標記
 機密掃描規則（R-21）MUST 掃描所有 tier 的 tracked 文字檔，不得因 `tier !=
-shareable` 跳過。偵測結果 MUST 分成 `structural`、`credential` 與 `marker`：
-結構與憑證偵測器恆啟用；marker 則沿用 baseline 與 per-repo extend-only 設定，
-且 `public_names` 只能抑制 marker。
+shareable` 跳過。偵測結果 MUST 分成 `structural`、`credential`、`marker` 與
+`identity`：結構與憑證偵測器恆啟用；marker 與 identity 沿用 baseline 與 per-repo
+extend-only 設定，且 `public_names` 只能抑制這兩類。
 
 R-21 MUST 依下列矩陣採用最嚴重 verdict：
 
-| tier / visibility | structural 或 credential | marker | clean |
-| --- | --- | --- | --- |
-| `shareable` / 任意 | FAIL | FAIL | PASS |
-| 非 shareable / `public` | FAIL | WARN | PASS |
-| 非 shareable / `private` 或 `internal` | WARN | WARN | PASS |
-| 非 shareable / `unknown` | FAIL | WARN | PASS |
+| tier / visibility | structural 或 credential | marker | identity | clean |
+| --- | --- | --- | --- | --- |
+| `shareable` / 任意 | FAIL | FAIL | FAIL | PASS |
+| 非 shareable / `public` | FAIL | WARN | WARN | PASS |
+| 非 shareable / `private` 或 `internal` | WARN | WARN | 不回報 | PASS |
+| 非 shareable / `unknown` | FAIL | WARN | WARN | PASS |
 
 #### Scenario: shareable repo 的任一命中皆失敗
 - **WHEN** 一個 `tier: shareable` repo 命中 structural、credential 或 marker detector
@@ -56,6 +58,63 @@ R-21 MUST 依下列矩陣採用最嚴重 verdict：
 #### Scenario: clean repo 通過
 - **WHEN** repo 沒有任何 R-21 命中
 - **THEN** R-21 回報 PASS；visibility unknown 時訊息仍明示 unknown
+
+### Requirement: PR 範圍內每個 commit 新增的內容必須納入掃描
+有 PR context 時，R-21 MUST 在 head tree 之外，另掃描 base 到 PR head 之間每個 commit
+新增的內容，並使用與 tree 掃描相同的偵測器、路徑豁免與編碼判定。PR head MUST 優先採用
+provider 提供的 head commit；平台為 CI 合成的 merge commit MUST NOT 被視為 PR 的一部分。
+base 原本就有的內容，以及 merge commit 從任一 parent 帶入的內容，MUST NOT 當成新增。
+命中時訊息 MUST 說明事後刪檔不足以修正，須改寫分支歷史或重建 PR。
+
+#### Scenario: 新增後又刪除的內容仍失敗
+- **WHEN** `tier: shareable` repo 的 PR 某個 commit 新增含家目錄絕對路徑的檔案，後續 commit 又刪除它
+- **THEN** R-21 回報 FAIL，detail 指出新增它的 commit，且訊息說明須改寫分支歷史
+
+#### Scenario: 只移除既有內容的清理 PR 通過
+- **WHEN** PR 只刪除 base 原本就有的命中內容
+- **THEN** R-21 不因該內容回報命中
+
+#### Scenario: 併入 base 分支不重複回報
+- **WHEN** PR 分支以 merge commit 併入 base 分支，而命中內容來自 base 分支
+- **THEN** R-21 不將該內容視為 PR 新增
+
+#### Scenario: merge commit 自行加入的內容會被回報
+- **WHEN** merge commit 的結果含有任何 parent 都沒有的命中行
+- **THEN** R-21 將它視為該 merge commit 新增的內容
+
+### Requirement: PR 範圍的 commit 身分必須比對機密標記
+有 PR context 時，R-21 MUST 以同一份 effective markers 比對範圍內每個 commit 原始物件的
+author 與 committer email，命中歸類為 `identity`。mailmap MUST NOT 影響判定，且 MUST NOT
+為此新增另一份身分設定。
+
+#### Scenario: shareable repo 的雇主身分失敗
+- **WHEN** `tier: shareable` repo 的 PR 範圍內任一 commit 的 author 或 committer email 命中 marker
+- **THEN** R-21 回報 FAIL，detail 只列短 commit SHA 與角色
+
+#### Scenario: 私有的非 shareable repo 不回報身分
+- **WHEN** 非 shareable 且 visibility 為 `private` 或 `internal` 的 repo 有相同的 commit 身分
+- **THEN** R-21 不回報 identity 命中
+
+### Requirement: 未掃描的 commit 範圍不得回報為通過
+R-21 在有 PR context 但 commit 範圍不完整時 MUST 至少回報 WARN 並說明原因，包括 base 或
+head 不在本機、或 shallow clone 截斷 PR 歷史。沒有 PR context 時 tree 掃描 MUST 照常執行，
+且訊息 MUST 說明 commit 範圍未評估。
+
+#### Scenario: shallow clone 不當成通過
+- **WHEN** CI 以 shallow clone 執行，PR 範圍的歷史被截斷，且 tree 沒有命中
+- **THEN** R-21 回報 WARN，並指出需要完整歷史
+
+#### Scenario: 沒有 PR context 時說明範圍未評估
+- **WHEN** 在沒有 PR context 的情況下執行，且 tree 沒有命中
+- **THEN** R-21 回報 PASS，訊息說明 PR commit 範圍未評估
+
+### Requirement: agent 範本不得含 baseline marker
+canonical `CLAUDE.md` 範本 MUST NOT 含 baseline `markers` 的任何項目，使套用範本的
+shareable repo 不會因範本本身而命中 R-21。
+
+#### Scenario: 範本與 baseline 一致
+- **WHEN** 以 baseline `markers` 逐項比對 canonical `CLAUDE.md`
+- **THEN** 沒有任何項目命中
 
 ### Requirement: 機密掃描規則必須排除自身定義與 fixtures
 由於 denylist 字串必然出現在規則實作、其測試 fixtures、以及被豁免的文件中，R-21 MUST 將這些路徑排除於掃描之外，使規則不會掃到自己。
@@ -123,9 +182,9 @@ payload > CLI > `unknown`。Policy engine MUST NOT 為此呼叫 GitHub 或 GitLa
 - **THEN** `RuleContext.repo_visibility` 為 `unknown`
 
 ### Requirement: 機密掃描輸出不得洩漏命中內容
-R-21 的 detail MUST 僅輸出 repo-relative `path:line`、detector 類別與受限命中筆數；
-message MAY 輸出各 detector 的命中數，但 MUST NOT 輸出 matched value、原始 line
-或 token 片段。
+R-21 的 detail MUST 僅輸出短 commit SHA、repo-relative `path:line`、detector 類別、
+身分角色（author／committer）與受限命中筆數；message MAY 輸出各 detector 的命中數，但
+MUST NOT 輸出 matched value、email、原始 line 或 token 片段。
 
 #### Scenario: credential 命中只輸出位置與類別
 - **WHEN** tracked 檔含測試 credential 且 R-21 命中
@@ -135,3 +194,31 @@ message MAY 輸出各 detector 的命中數，但 MUST NOT 輸出 matched value�
 - **WHEN** tracked 檔含 confidential marker 且 R-21 命中
 - **THEN** detail 僅標示 `marker` 類別，不輸出 matched marker 或原始行
 
+#### Scenario: identity 命中不輸出 email
+- **WHEN** PR 範圍內 commit 的 author email 命中 marker
+- **THEN** detail 僅列短 commit SHA、角色與 `identity`，不輸出 email 或姓名
+
+### Requirement: 公開前稽核工具必須逐面回報涵蓋範圍
+引擎 SHALL 提供唯讀的 `python3 -m policy_check.publish_audit`，供 repo 從 private 改為
+public 之前執行。它 MUST 使用與 R-21 相同的偵測器、標記與 allow list，MUST NOT 是
+R-xx gate 規則，也 MUST NOT 輸出命中內容。本機部分 MUST 涵蓋所有 ref 可達的檔案歷史、
+commit 與 annotated tag 的身分和訊息；指定 GitHub repo 時 MUST 透過 REST API 另外涵蓋
+遠端 ref、issue／PR 內文與留言、review、release notes 與有明確上限的 Actions 日誌。
+每個範圍 MUST 標示 scanned、partially scanned 或 NOT scanned 及原因，無法透過 API 讀取的
+編輯紀錄 MUST 明列。
+
+#### Scenario: 完整且無命中
+- **WHEN** 要求的範圍都已掃完且沒有命中
+- **THEN** exit code 為 0
+
+#### Scenario: 有命中
+- **WHEN** 任一 ref 的歷史、commit 身分或 GitHub 文字命中
+- **THEN** exit code 為 1，輸出只含位置與 detector 類別
+
+#### Scenario: 涵蓋不完整不當成乾淨
+- **WHEN** 沒有命中，但 clone 為 shallow、遠端 ref 不在本機、API 拒絕存取，或 Actions run 超過上限
+- **THEN** exit code 為 2，並在涵蓋表指出未掃的部分
+
+#### Scenario: mirror clone 使用 repo 自己的設定
+- **WHEN** 對 bare mirror clone 執行且未指定 `--config`
+- **THEN** 工具從 `HEAD` 讀取該 repo 的 policy config
