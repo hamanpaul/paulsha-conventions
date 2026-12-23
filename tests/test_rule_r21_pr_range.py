@@ -39,11 +39,13 @@ class Repo:
         self.publish_main()
         self.git("checkout", "-q", "-b", "feature/x")
 
-    def git(self, *args: str, author: str = CLEAN_EMAIL, committer: str = CLEAN_EMAIL) -> str:
+    def git(self, *args: str, author: str = CLEAN_EMAIL, committer: str = CLEAN_EMAIL,
+            name: str = "dev", when: str = "") -> str:
         env = {
             **os.environ,
+            **({"GIT_COMMITTER_DATE": when} if when else {}),
             "GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_SYSTEM": os.devnull,
-            "GIT_AUTHOR_NAME": "dev", "GIT_AUTHOR_EMAIL": author,
+            "GIT_AUTHOR_NAME": name, "GIT_AUTHOR_EMAIL": author,
             "GIT_COMMITTER_NAME": "dev", "GIT_COMMITTER_EMAIL": committer,
         }
         return subprocess.run(
@@ -51,17 +53,17 @@ class Repo:
             check=True, capture_output=True, text=True, env=env,
         ).stdout.strip()
 
-    def write(self, name, text: str) -> None:
+    def write(self, name, text: str | bytes) -> None:
         path = self.root / name
         path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(text, encoding="utf-8")
+        path.write_bytes(text if isinstance(text, bytes) else text.encode("utf-8"))
 
     def commit(self, message: str, **identity: str) -> str:
         self.git("add", "-A")
         self.git("commit", "-q", "--allow-empty", "-m", message, **identity)
         return self.git("rev-parse", "HEAD")
 
-    def add_then_delete(self, name, text: str) -> str:
+    def add_then_delete(self, name, text: str | bytes) -> str:
         self.write(name, text)
         added = self.commit("add")
         (self.root / name).unlink()
@@ -102,7 +104,7 @@ def _assert_redacted(result) -> None:
 
 @pytest.mark.parametrize("secret, detector", [
     (HOME, "structural"), (TOKEN, "credential"), (EMPLOYER, "marker"),
-])
+], ids=["home", "token", "marker"])
 def test_content_added_then_deleted_inside_the_pr_fails(repo, secret, detector):
     sha = repo.add_then_delete("prompts/worker.md", f"title\n\nuse {secret}\n")
     result = repo.check()
@@ -217,6 +219,141 @@ def test_diff_attributes_cannot_hide_content(repo):
     assert "structural:2" in repo.check().message
 
 
+def _rename_then_merge_leaking_main(repo: Repo) -> None:
+    """分支把 old/ 改名為 new/，main 在 old/a.txt 帶入命中行，再把 main 併進分支。"""
+    repo.git("checkout", "-q", "main")
+    body = "".join(f"line {n}\n" for n in range(8))
+    repo.write("old/a.txt", body)
+    repo.commit("base file")
+    repo.publish_main()
+    repo.git("checkout", "-q", "feature/x")
+    repo.git("merge", "-q", "--no-ff", "-m", "sync", "main")
+    repo.git("mv", "old", "new")
+    repo.commit("rename")
+    repo.git("checkout", "-q", "main")
+    repo.write("old/a.txt", f"{body}{HOME}x\n")
+    repo.commit("main leaks")
+    repo.write("old/a.txt", body)
+    repo.commit("main cleans")
+    repo.publish_main()
+    repo.git("checkout", "-q", "feature/x")
+    repo.git("merge", "-q", "--no-ff", "--no-commit", "main~1")
+
+
+def test_merged_content_is_recognised_when_the_branch_renamed_the_file(repo):
+    _rename_then_merge_leaking_main(repo)
+    repo.commit("merge main while it leaks")
+    assert HOME in (repo.root / "new/a.txt").read_text(encoding="utf-8")
+    repo.git("merge", "-q", "--no-ff", "-m", "merge clean main", "main")
+    assert repo.check().status == Status.PASS
+
+
+def test_merge_commit_adding_its_own_line_to_a_renamed_file_is_reported(repo):
+    _rename_then_merge_leaking_main(repo)
+    repo.write("new/a.txt", (repo.root / "new/a.txt").read_text(encoding="utf-8") + f"{HOME}y\n")
+    sha = repo.commit("merge main while it leaks")
+    repo.write("new/a.txt", "clean\n")
+    repo.commit("clean")
+    result = repo.check()
+    assert result.status == Status.FAIL
+    assert result.detail == f"{sha[:12]} new/a.txt:10 structural"
+
+
+LEGACY_TEXT = [
+    ("cp950", "\u5bb6\u76ee\u9304 "), ("latin-1", "caf\xe9 "), ("utf-16", "\u4e0a "),
+    ("utf-16-le", ""),
+]
+
+
+@pytest.mark.parametrize("encoding, prefix", LEGACY_TEXT, ids=[case[0] for case in LEGACY_TEXT])
+def test_text_that_is_not_utf8_is_scanned(repo, encoding, prefix):
+    data = f"title\n{prefix}{HOME}x\n".encode(encoding)
+    sha = repo.add_then_delete("notes.txt", data)
+    assert repo.check().detail == f"{sha[:12]} notes.txt:2 structural"
+    repo.write("kept.txt", data)
+    repo.commit("keep")
+    assert repo.check(pr_base_ref=None, pr_head_ref=None).detail == "kept.txt:2 structural"
+
+
+def test_binary_content_is_not_read_but_the_message_says_so(repo):
+    data = b"\x7fELF\x00\xff\xfe" + f"{HOME}x\n".encode()
+    repo.write("tool", data)
+    repo.commit("tool")
+    result = repo.check()
+    assert result.status == Status.PASS
+    assert "1 binary file version(s) in PR commits not read" in result.message
+    assert "1 tracked binary file(s) not read" in result.message
+    repo.write("tool", "text\n")
+    repo.commit("text")
+    assert "tracked binary" not in repo.check().message
+
+
+# 檔名與 commit 訊息
+
+@pytest.mark.parametrize("name, shown", [
+    (f"docs/{EMPLOYER}-notes.md", "docs/***-notes.md"),
+    (f"img/{EMPLOYER}.png", "img/***.png"),
+    (f"node_modules/{EMPLOYER}/a.js", "node_modules/***/a.js"),
+], ids=["text", "binary", "vendored"])
+def test_a_new_file_name_can_be_the_finding(repo, name, shown):
+    sha = repo.add_then_delete(name, "clean\n")
+    result = repo.check()
+    assert result.status == Status.FAIL
+    assert result.detail == f"{sha[:12]} file name {shown} marker"
+    _assert_redacted(result)
+
+
+def test_paths_are_redacted_wherever_they_are_printed(repo):
+    name = f"notes/{EMPLOYER}/a_{EMPLOYER}{HOME}x.md"
+    sha = repo.add_then_delete(name, f"{HOME}x\n")
+    result = repo.check()
+    assert f"{sha[:12]} notes/***/a_******x.md:1 structural" in result.detail
+    _assert_redacted(result)
+    repo.write(name, f"{HOME}x\n")
+    repo.commit("back")
+    result = repo.check(pr_base_ref=None, pr_head_ref=None)
+    assert result.detail == "notes/***/a_******x.md:1 structural"
+    _assert_redacted(result)
+
+
+def test_names_the_base_already_had_are_not_new(repo):
+    repo.git("checkout", "-q", "main")
+    repo.write(f"docs/{EMPLOYER}.md", "a\n")
+    repo.commit("old name")
+    repo.publish_main()
+    repo.git("checkout", "-q", "feature/x")
+    repo.git("rebase", "-q", "main")
+    repo.write(f"docs/{EMPLOYER}.md", "b\n")
+    repo.commit("edit")
+    repo.git("mv", "docs", "guide")
+    repo.commit("move the directory")
+    repo.git("rm", "-rq", "guide")
+    repo.commit("remove")
+    assert repo.check().status == Status.PASS
+
+
+def test_commit_message_is_scanned(repo):
+    message = f"fix: x\n\nran in {HOME}work\n\nCo-authored-by: P <1+p_{EMPLOYER}@example.com>"
+    sha = repo.commit(message)
+    repo.git("merge", "-q", "--no-ff", "-m", "clean merge", "main")
+    result = repo.check()
+    assert result.status == Status.FAIL
+    assert result.detail.splitlines() == [
+        f"{sha[:12]} message:3 structural", f"{sha[:12]} message:5 marker",
+    ]
+    _assert_redacted(result)
+
+
+def test_message_signature_is_normal_in_a_private_work_repo_but_a_token_is_not(tmp_path):
+    repo = Repo(tmp_path / "repo", tier="work")
+    repo.drop_old_hit()
+    repo.commit(f"fix: x\n\nSigned-off-by: P <{EMPLOYER_EMAIL}>")
+    assert repo.check(visibility="private").status == Status.PASS
+    assert repo.check(visibility="public").status == Status.WARN
+    repo.commit(f"fix: y\n\n{TOKEN}")
+    assert repo.check(visibility="private").status == Status.WARN
+
+
 def test_range_detail_is_capped_but_counts_are_complete(repo):
     repo.add_then_delete("many.txt", "".join(f"{HOME}{n}\n" for n in range(30)))
     result = repo.check()
@@ -230,6 +367,8 @@ def test_range_detail_is_capped_but_counts_are_complete(repo):
     ({"author": EMPLOYER_EMAIL}, "author"),
     ({"committer": EMPLOYER_EMAIL}, "committer"),
     ({"author": EMPLOYER_EMAIL, "committer": EMPLOYER_EMAIL.upper()}, "author+committer"),
+    ({"author": f"1+dev_{EMPLOYER}@users.noreply.example"}, "author"),
+    ({"name": f"dev ({EMPLOYER})"}, "author"),
 ])
 def test_employer_identity_in_the_range_fails_for_shareable(repo, identity, role):
     sha = repo.commit("work", **identity)
@@ -240,6 +379,19 @@ def test_employer_identity_in_the_range_fails_for_shareable(repo, identity, role
     assert "identity:1" in result.message
     assert "rewrite the branch history" in result.message
     _assert_redacted(result)
+
+
+def test_marker_inside_a_longer_word_is_not_an_identity(repo):
+    repo.commit("work", author=f"dev@x{EMPLOYER}.example", committer=f"{EMPLOYER}0@example.com")
+    assert repo.check().status == Status.PASS
+
+
+def test_identity_accepts_a_repo_marker_that_starts_with_a_symbol(tmp_path):
+    extra = "secret_scan:\n  allow: [.project-policy.yml]\n  markers: ['@acme.example']\n"
+    repo = Repo(tmp_path / "repo", extra=extra)
+    repo.drop_old_hit()
+    repo.commit("work", author="dev@acme.example")
+    assert repo.check().status == Status.FAIL
 
 
 @pytest.mark.parametrize("visibility, status", [
@@ -341,6 +493,90 @@ def test_shallow_clone_warns_instead_of_passing(repo, tmp_path):
     assert result.status == Status.WARN
     assert "shallow clone" in result.message
     assert "fetch-depth: 0" in result.message
+
+
+@pytest.mark.parametrize("depth", [1, 2])
+def test_truncated_base_does_not_turn_old_history_into_pr_commits(repo, tmp_path, depth):
+    """完整 checkout 之後再 ``git fetch --depth=N`` base，是 CI 常見的寫法。"""
+    repo.git("checkout", "-q", "main")
+    repo.drop_old_hit()
+    repo.commit("old work", author=EMPLOYER_EMAIL)
+    repo.git("branch", "-f", "feature/x", "main")
+    repo.git("checkout", "-q", "feature/x")
+    repo.commit("clean feature")
+    for step in range(3):
+        repo.git("checkout", "-q", "main")
+        repo.commit(f"main moves {step}")
+    clone = tmp_path / "clone"
+    url = repo.root.as_uri()
+    subprocess.run(["git", "clone", "-q", "--single-branch", "-b", "feature/x", url, str(clone)],
+                   check=True, capture_output=True)
+    repo.root = clone
+    repo.git("fetch", "-q", f"--depth={depth}", "origin", "main:refs/remotes/origin/main")
+    result = repo.check()
+    assert result.status == Status.WARN
+    assert "NOT evaluated: this is a shallow clone" in result.message
+    assert result.detail == ""
+
+
+def test_shallow_clone_that_holds_the_whole_range_is_scanned(repo, tmp_path):
+    repo.git("checkout", "-q", "main")
+    for step in range(4):
+        repo.commit(f"older main {step}")
+    repo.git("checkout", "-q", "-B", "feature/x")
+    repo.write("a.txt", f"{HOME}x\n")
+    sha = repo.commit("add", when="2040-01-01T00:00:00Z")
+    repo.git("rm", "-q", "a.txt")
+    repo.write("old.txt", "clean\n")
+    repo.commit("delete", when="2040-01-02T00:00:00Z")
+    clone = tmp_path / "clone"
+    subprocess.run(
+        ["git", "clone", "-q", "--depth=3", "--no-single-branch",
+         repo.root.as_uri(), str(clone)],
+        check=True, capture_output=True,
+    )
+    repo.root = clone
+    assert (clone / ".git/shallow").exists()
+    result = repo.check()
+    assert result.status == Status.FAIL
+    assert result.detail == f"{sha[:12]} a.txt:1 structural"
+
+
+def test_shallow_ref_outside_the_pr_does_not_stop_the_scan(repo, tmp_path):
+    sha = repo.add_then_delete("a.txt", f"{HOME}x\n")
+    repo.git("checkout", "-q", "--orphan", "other")
+    repo.commit("other 1")
+    repo.commit("other 2")
+    clone = tmp_path / "clone"
+    url = repo.root.as_uri()
+    subprocess.run(["git", "clone", "-q", "--single-branch", "-b", "feature/x", url, str(clone)],
+                   check=True, capture_output=True)
+    base = repo.git("rev-parse", "main")
+    repo.root = clone
+    repo.git("fetch", "-q", "--depth=1", "origin", "other")
+    assert (clone / ".git/shallow").exists()
+    assert repo.check(pr_base_sha=base).detail == f"{sha[:12]} a.txt:1 structural"
+
+
+def test_subdirectory_repo_uses_its_own_paths_and_scope(repo):
+    """monorepo 子專案：allow list 與範圍都相對於 repo_root，與 tree 掃描一致。"""
+    policy = (repo.root / ".project-policy.yml").read_text(encoding="utf-8")
+    repo.write("proj/.project-policy.yml", f"{policy}secret_scan:\n  allow: ['docs/**']\n")
+    repo.write("proj/a.txt", "x\n")
+    repo.add_then_delete("proj/docs/a.md", f"{HOME}x\n")
+    repo.add_then_delete("sibling/a.md", f"{HOME}x\n")
+    repo.git("checkout", "-q", "-b", "side")
+    repo.commit("side")
+    repo.git("checkout", "-q", "feature/x")
+    repo.git("merge", "-q", "--no-ff", "--no-commit", "side")
+    repo.write("proj/docs/b.md", f"{HOME}y\n")
+    repo.commit("merge commit touches an allow-listed file")
+    top, repo.root = repo.root, repo.root / "proj"
+    assert repo.check().status == Status.PASS
+    repo.root = top
+    sha = repo.add_then_delete("proj/src/a.txt", f"{HOME}z\n")
+    repo.root = top / "proj"
+    assert repo.check().detail == f"{sha[:12]} src/a.txt:1 structural"
 
 
 def test_tree_hit_still_fails_when_the_range_is_unknown(tmp_path):

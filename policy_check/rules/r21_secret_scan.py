@@ -13,8 +13,6 @@ from policy_check.rules._secret_scan import (
     git_output,
     iter_file_versions,
     list_commits,
-    parse_metadata,
-    printable,
     shallow_boundary,
 )
 from policy_check.rules.base import RuleContext, RuleResult, Status
@@ -114,24 +112,34 @@ def _pr_commits(ctx: RuleContext) -> tuple[list[str], str, str]:
     if not head:
         raise GitScanError("the PR head commit is not in this clone")
     commits = list_commits(root, head, f"^{base}")
-    if shallow_boundary(root).intersection(commits):
-        raise GitScanError("this is a shallow clone and the PR history is truncated")
+    boundary = shallow_boundary(root) if commits else set()
+    if boundary:
+        # ``^base`` 排除不掉 base 被截斷的歷史，那些 commit 會被誤算成 PR 的；它們都不晚於
+        # 截斷處，所以範圍內的 commit 全部比截斷處新，範圍才可信。
+        listing = git_output(root, "rev-list", "--timestamp", head, base).decode("ascii")
+        date = {sha: int(stamp) for stamp, sha in map(str.split, listing.splitlines())}
+        cuts = [date[commit] for commit in boundary if commit in date]
+        if cuts and min(date[commit] for commit in commits) <= max(cuts):
+            raise GitScanError(
+                "this is a shallow clone and the history of the PR or its base is truncated"
+            )
     return commits, base, head
 
 
 def _scan_commits(
     ctx: RuleContext, scanner: SecretScanner, commits: list[str],
     findings: _Findings, *, identities: bool,
-) -> None:
+) -> int:
+    """回傳沒有讀取的 binary 檔案版本數。"""
     with ObjectReader(ctx.repo_root) as objects:
-        for commit in commits if identities else ():
-            people, _message = parse_metadata(objects.read(commit)[1])
-            roles = [p.role for p in people if scanner.has_marker(p.email)]
-            if roles:
-                findings.add(f"{commit[:12]} {'+'.join(roles)}", "identity")
-        history = iter_file_versions(ctx.repo_root, commits)
-        for hit in FileHistoryScan(objects, scanner).run(history):
-            findings.add(f"{hit.commit[:12]} {printable(hit.path)}:{hit.line}", hit.detector)
+        for commit in commits:
+            for place, detector in scanner.scan_metadata(objects.read(commit)[1]):
+                if identities or detector not in {"identity", "marker"}:
+                    findings.add(f"{commit[:12]} {place}", detector)
+        history = FileHistoryScan(ctx.repo_root, objects, scanner)
+        for hit in history.run(iter_file_versions(ctx.repo_root, commits)):
+            findings.add(f"{hit.commit[:12]} {hit.place}", hit.detector)
+    return len(history.unread)
 
 
 @register
@@ -154,23 +162,27 @@ class R21SecretScan:
         scanner = SecretScanner(config)
 
         tree = _Findings(CONTENT_DETECTORS)
+        unread = 0
         for rel, path in _iter_files(ctx.repo_root, scanner):
             try:
                 hits = scanner.scan_bytes(path.read_bytes())
             except OSError:
                 continue
+            unread += hits is None
             for hit in hits or ():
-                tree.add(f"{printable(rel)}:{hit.line}", hit.detector)
+                tree.add(f"{scanner.redact(rel)}:{hit.line}", hit.detector)
 
-        # 雇主身分在私有的非 shareable repo 是正常狀態，不回報。
+        # 雇主身分（含 commit 訊息裡的署名）在私有的非 shareable repo 是正常狀態，不回報。
         identities = tier == "shareable" or visibility in {"public", "unknown"}
         history = _Findings((*CONTENT_DETECTORS, "identity"))
         floor = Status.PASS
         if ctx.has_pr_context:
             try:
                 commits, base, head = _pr_commits(ctx)
-                _scan_commits(ctx, scanner, commits, history, identities=identities)
+                skipped = _scan_commits(ctx, scanner, commits, history, identities=identities)
                 scope = f"{len(commits)} PR commit(s) in {base[:12]}..{head[:12]} scanned."
+                if skipped:
+                    scope += f" {skipped} binary file version(s) in PR commits not read."
                 if ctx.pr_head_sha and head != ctx.pr_head_sha:
                     floor = Status.WARN
                     scope += (
@@ -185,6 +197,8 @@ class R21SecretScan:
                 )
         else:
             scope = "PR commit range not evaluated (no PR context)."
+        if unread:
+            scope += f" {unread} tracked binary file(s) not read."
 
         terms = f"tier={tier!r}, visibility={visibility!r}"
         if not tree and not history:

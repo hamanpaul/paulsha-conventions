@@ -2,7 +2,7 @@
 
 ## Purpose
 定義 repo 內容 tier 與機密掃描（R-21）的契約：掃描範圍（現行檔案、PR 範圍內每個 commit
-新增的內容、commit 身分）、依 tier 與 visibility 的判定、標記清單來源與輸出遮蔽，以及把
+新增的內容、commit 訊息與身分）、依 tier 與 visibility 的判定、標記清單來源與輸出遮蔽，以及把
 repo 從 private 改為 public 之前使用的唯讀稽核工具。
 ## Requirements
 ### Requirement: 納管 repo 必須宣告內容 tier
@@ -20,7 +20,8 @@ repo 從 private 改為 public 之前使用的唯讀稽核工具。
 機密掃描規則（R-21）MUST 掃描所有 tier 的 tracked 文字檔，不得因 `tier !=
 shareable` 跳過。偵測結果 MUST 分成 `structural`、`credential`、`marker` 與
 `identity`：結構與憑證偵測器恆啟用；marker 與 identity 沿用 baseline 與 per-repo
-extend-only 設定，且 `public_names` 只能抑制這兩類。
+extend-only 設定，且 `public_names` 只能抑制這兩類。文字檔不限 UTF-8：帶 BOM 的 UTF-16
+與 Big5、Latin-1 等舊編碼 MUST 一併比對；沒有讀取的 binary 檔 MUST 在訊息中列出數量。
 
 R-21 MUST 依下列矩陣採用最嚴重 verdict：
 
@@ -51,6 +52,14 @@ R-21 MUST 依下列矩陣採用最嚴重 verdict：
 - **WHEN** 一個非 shareable 且 visibility 為 `unknown` 的 repo 命中 structural 或 credential detector
 - **THEN** R-21 回報 FAIL，且訊息明示 visibility unknown
 
+#### Scenario: 非 UTF-8 文字檔仍會掃描
+- **WHEN** `tier: shareable` repo 有 Big5 或 UTF-16 編碼的文字檔，內含家目錄絕對路徑
+- **THEN** R-21 回報 FAIL
+
+#### Scenario: 沒有讀取的 binary 不隱藏
+- **WHEN** repo 有內容為 binary、但副檔名不在跳過清單的檔案，且沒有其他命中
+- **THEN** R-21 回報 PASS，訊息列出未讀取的 binary 檔數量
+
 #### Scenario: 同時命中採最嚴重 verdict
 - **WHEN** 同一 repo 同時命中會導致 WARN 與 FAIL 的 detector
 - **THEN** R-21 回報 FAIL
@@ -61,9 +70,11 @@ R-21 MUST 依下列矩陣採用最嚴重 verdict：
 
 ### Requirement: PR 範圍內每個 commit 新增的內容必須納入掃描
 有 PR context 時，R-21 MUST 在 head tree 之外，另掃描 base 到 PR head 之間每個 commit
-新增的內容，並使用與 tree 掃描相同的偵測器、路徑豁免與編碼判定。PR head MUST 優先採用
-provider 提供的 head commit；平台為 CI 合成的 merge commit MUST NOT 被視為 PR 的一部分。
-base 原本就有的內容，以及 merge commit 從任一 parent 帶入的內容，MUST NOT 當成新增。
+新增的檔案內容、新增的檔名與 commit 訊息，並使用與 tree 掃描相同的偵測器、路徑豁免與編碼
+判定；allow list 與掃描範圍 MUST 和 tree 掃描一樣相對於 `--repo`，即使它是 git repo 的
+子目錄。PR head MUST 優先採用 provider 提供的 head commit；平台為 CI 合成的 merge commit
+MUST NOT 被視為 PR 的一部分。base 原本就有的內容，以及 merge commit 從任一 parent 帶入的
+內容（含分支已將該檔改名的情形），MUST NOT 當成新增。
 命中時訊息 MUST 說明事後刪檔不足以修正，須改寫分支歷史或重建 PR。
 
 #### Scenario: 新增後又刪除的內容仍失敗
@@ -78,31 +89,53 @@ base 原本就有的內容，以及 merge commit 從任一 parent 帶入的內�
 - **WHEN** PR 分支以 merge commit 併入 base 分支，而命中內容來自 base 分支
 - **THEN** R-21 不將該內容視為 PR 新增
 
+#### Scenario: 分支改過檔名後併入 base 分支
+- **WHEN** PR 分支已將某檔改名，之後併入在舊檔名帶入命中行的 base 分支
+- **THEN** R-21 不將該命中行視為 PR 新增
+
+#### Scenario: 新檔名或 commit 訊息命中
+- **WHEN** PR 範圍內某個 commit 新增檔名含 marker 的檔案，或訊息含家目錄絕對路徑
+- **THEN** R-21 依判定矩陣回報，detail 以 `file name` 或 `message:line` 指出位置
+
+#### Scenario: 子目錄 repo 沿用自己的 allow list
+- **WHEN** `--repo` 指向 git repo 的子目錄，且 PR 只在該目錄 allow list 內的路徑或其他子目錄新增命中內容
+- **THEN** R-21 不回報命中
+
 #### Scenario: merge commit 自行加入的內容會被回報
 - **WHEN** merge commit 的結果含有任何 parent 都沒有的命中行
 - **THEN** R-21 將它視為該 merge commit 新增的內容
 
 ### Requirement: PR 範圍的 commit 身分必須比對機密標記
 有 PR context 時，R-21 MUST 以同一份 effective markers 比對範圍內每個 commit 原始物件的
-author 與 committer email，命中歸類為 `identity`。mailmap MUST NOT 影響判定，且 MUST NOT
+author 與 committer 姓名與 email，命中歸類為 `identity`。身分與 commit 訊息的比對 MUST
+將底線視為字界，以涵蓋 `user_company` 形式的帳號。mailmap MUST NOT 影響判定，且 MUST NOT
 為此新增另一份身分設定。
 
 #### Scenario: shareable repo 的雇主身分失敗
-- **WHEN** `tier: shareable` repo 的 PR 範圍內任一 commit 的 author 或 committer email 命中 marker
+- **WHEN** `tier: shareable` repo 的 PR 範圍內任一 commit 的 author 或 committer 姓名或 email 命中 marker
 - **THEN** R-21 回報 FAIL，detail 只列短 commit SHA 與角色
 
 #### Scenario: 私有的非 shareable repo 不回報身分
-- **WHEN** 非 shareable 且 visibility 為 `private` 或 `internal` 的 repo 有相同的 commit 身分
-- **THEN** R-21 不回報 identity 命中
+- **WHEN** 非 shareable 且 visibility 為 `private` 或 `internal` 的 repo 有相同的 commit 身分，或 commit 訊息的署名含 marker
+- **THEN** R-21 不回報該命中
 
 ### Requirement: 未掃描的 commit 範圍不得回報為通過
 R-21 在有 PR context 但 commit 範圍不完整時 MUST 至少回報 WARN 並說明原因，包括 base 或
-head 不在本機、或 shallow clone 截斷 PR 歷史。沒有 PR context 時 tree 掃描 MUST 照常執行，
+head 不在本機，或 shallow clone 截斷 PR 或 base 的歷史，以致無法確定哪些 commit 屬於
+這個 PR。沒有 PR context 時 tree 掃描 MUST 照常執行，
 且訊息 MUST 說明 commit 範圍未評估。
 
 #### Scenario: shallow clone 不當成通過
 - **WHEN** CI 以 shallow clone 執行，PR 範圍的歷史被截斷，且 tree 沒有命中
 - **THEN** R-21 回報 WARN，並指出需要完整歷史
+
+#### Scenario: base 被截斷時不把舊歷史算進 PR
+- **WHEN** 完整 checkout 之後以 `git fetch --depth=1` 取得 base，使 base 的歷史不在本機
+- **THEN** R-21 回報 WARN，不將 base 的舊 commit 回報為 PR 命中
+
+#### Scenario: 截斷處早於整個 PR 範圍仍會掃描
+- **WHEN** shallow clone 的截斷處早於 PR 範圍內所有 commit
+- **THEN** R-21 照常掃描該範圍
 
 #### Scenario: 沒有 PR context 時說明範圍未評估
 - **WHEN** 在沒有 PR context 的情況下執行，且 tree 沒有命中
@@ -184,7 +217,8 @@ payload > CLI > `unknown`。Policy engine MUST NOT 為此呼叫 GitHub 或 GitLa
 ### Requirement: 機密掃描輸出不得洩漏命中內容
 R-21 的 detail MUST 僅輸出短 commit SHA、repo-relative `path:line`、detector 類別、
 身分角色（author／committer）與受限命中筆數；message MAY 輸出各 detector 的命中數，但
-MUST NOT 輸出 matched value、email、原始 line 或 token 片段。
+MUST NOT 輸出 matched value、email、原始 line 或 token 片段。檔名本身含命中內容時，
+該部分 MUST 以 `***` 取代。
 
 #### Scenario: credential 命中只輸出位置與類別
 - **WHEN** tracked 檔含測試 credential 且 R-21 命中
@@ -194,6 +228,10 @@ MUST NOT 輸出 matched value、email、原始 line 或 token 片段。
 - **WHEN** tracked 檔含 confidential marker 且 R-21 命中
 - **THEN** detail 僅標示 `marker` 類別，不輸出 matched marker 或原始行
 
+#### Scenario: 路徑含命中內容時遮蔽
+- **WHEN** 命中檔案的路徑本身含 marker 或家目錄絕對路徑
+- **THEN** detail 的路徑以 `***` 取代該部分，行號與 detector 類別不變
+
 #### Scenario: identity 命中不輸出 email
 - **WHEN** PR 範圍內 commit 的 author email 命中 marker
 - **THEN** detail 僅列短 commit SHA、角色與 `identity`，不輸出 email 或姓名
@@ -202,7 +240,8 @@ MUST NOT 輸出 matched value、email、原始 line 或 token 片段。
 引擎 SHALL 提供唯讀的 `python3 -m policy_check.publish_audit`，供 repo 從 private 改為
 public 之前執行。它 MUST 使用與 R-21 相同的偵測器、標記與 allow list，MUST NOT 是
 R-xx gate 規則，也 MUST NOT 輸出命中內容。本機部分 MUST 涵蓋所有 ref 可達的檔案歷史、
-commit 與 annotated tag 的身分和訊息；指定 GitHub repo 時 MUST 透過 REST API 另外涵蓋
+commit 與 annotated tag 的身分和訊息，且 MUST 讀取 allow list 以外的所有檔案，包括 R-21
+不讀的 binary、`.venv` 與 `node_modules`；指定 GitHub repo 時 MUST 透過 REST API 另外涵蓋
 遠端 ref、issue／PR 內文與留言、review、release notes 與有明確上限的 Actions 日誌。
 每個範圍 MUST 標示 scanned、partially scanned 或 NOT scanned 及原因，無法透過 API 讀取的
 編輯紀錄 MUST 明列。
@@ -218,6 +257,14 @@ commit 與 annotated tag 的身分和訊息；指定 GitHub repo 時 MUST 透過
 #### Scenario: 涵蓋不完整不當成乾淨
 - **WHEN** 沒有命中，但 clone 為 shallow、遠端 ref 不在本機、API 拒絕存取，或 Actions run 超過上限
 - **THEN** exit code 為 2，並在涵蓋表指出未掃的部分
+
+#### Scenario: 單一來源損壞不中止稽核
+- **WHEN** 某個 Actions 日誌壓縮檔損壞，無法完整讀取
+- **THEN** 工具保留其他結果與已讀出的命中，並將該日誌列為未讀取的缺口
+
+#### Scenario: 只接受整個 repo
+- **WHEN** `--repo` 指向 git repo 的子目錄
+- **THEN** exit code 為 2，因為公開的是整個 repo
 
 #### Scenario: mirror clone 使用 repo 自己的設定
 - **WHEN** 對 bare mirror clone 執行且未指定 `--config`

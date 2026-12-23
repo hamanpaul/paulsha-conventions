@@ -34,11 +34,12 @@ def git(root: Path, *args: str, name: str = "dev", email: str = "dev@example.com
     ).stdout.strip()
 
 
-def commit(root: Path, files: dict[str, str], message: str = "work", **identity: str) -> str:
+def commit(root: Path, files: dict[str, str | bytes], message: str = "work",
+           **identity: str) -> str:
     for name, text in files.items():
         path = root / name
         path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(text, encoding="utf-8")
+        path.write_bytes(text if isinstance(text, bytes) else text.encode("utf-8"))
     git(root, "add", "-A")
     git(root, "commit", "-q", "--allow-empty", "-m", message, **identity)
     return git(root, "rev-parse", "HEAD")
@@ -100,8 +101,8 @@ def test_identity_message_tag_and_names_are_found(repo, audit):
     assert f"- commit {by_name[:12]} author identity" in out
     assert f"- commit {message[:12]} message:3 structural" in out
     assert f"- tag {tag[:12]} message:1 structural" in out
-    assert f"- {named[:12]} file name marker" in out
-    assert f"- {named[:12]} blob " in out           # 檔名本身就是命中，改以 blob 指認
+    assert f"- {named[:12]} file name ***/notes.md marker" in out
+    assert f"- {named[:12]} ***/notes.md:1 marker" in out
     assert f"- ref name at {named[:12]} marker" in out
 
 
@@ -112,7 +113,38 @@ def test_allow_list_is_honoured_and_reported_as_not_read(repo, audit):
     })
     code, out = audit()
     assert code == 0
-    assert "1 allow-listed or binary" in out
+    assert "1 of them allow-listed and not read" in out
+
+
+@pytest.mark.parametrize("name, data", [
+    ("build.log", f"\u4e0a\n{HOME}x\n".encode("utf-16")),
+    ("notes.md", f"\u5bb6\u76ee\u9304\n{HOME}x\n".encode("cp950")),
+    (".venv/pyvenv.cfg", f"\nhome = {HOME}bin\n".encode()),
+    ("node_modules/m/a.js", f"\n{HOME}x\n".encode()),
+    ("key.bin", b"\x00\xff\n-----BEGIN RSA " + b"PRIVATE KEY-----\n"),
+], ids=["utf-16", "cp950", "venv", "node_modules", "binary"])
+def test_files_r21_does_not_read_are_still_audited(repo, audit, name, data):
+    sha = commit(repo, {name: data})
+    code, out = audit()
+    assert code == 1
+    assert f"- {sha[:12]} {name}:2 structural" in out
+
+
+def test_name_of_a_binary_file_is_checked(repo, audit):
+    sha = commit(repo, {f"{EMPLOYER}-logo.png": b"\x89PNG\xff\x00"})
+    code, out = audit()
+    assert code == 1
+    assert f"- {sha[:12]} file name ***-logo.png marker" in out
+
+
+def test_unusual_ref_name_does_not_stop_the_audit(repo, audit):
+    git(repo, "branch", "we\u0085ird")
+    assert audit()[0] == 0
+
+
+def test_subdirectory_is_a_usage_error_because_all_of_the_repo_goes_public(repo, audit):
+    commit(repo, {"proj/.project-policy.yml": CONFIG})
+    assert audit(root=repo / "proj") == (2, "")
 
 
 def test_mirror_clone_reads_the_config_from_head(repo, audit, tmp_path):
@@ -228,6 +260,18 @@ def _log_archive(path: Path, text: str) -> str:
     return str(path)
 
 
+def _damaged_archive(path: Path, text: str) -> str:
+    buffer = io.BytesIO()
+    with zipfile.ZipFile(buffer, "w", zipfile.ZIP_DEFLATED) as archive:
+        archive.writestr("0_job.txt", text)
+        start = buffer.tell() + 40          # 第二個檔案的壓縮資料之內
+        archive.writestr("1_job.txt", "".join(f"{n * n}\n" for n in range(900)))
+    data = bytearray(buffer.getvalue())
+    data[start:start + 200] = b"\xff" * 200
+    path.write_bytes(data)
+    return str(path)
+
+
 def test_github_surfaces_all_clean_exits_zero(github, audit):
     code, out = audit("--github", SLUG)
     assert code == 0, out
@@ -290,6 +334,21 @@ def test_actions_logs_are_scanned_for_every_attempt(github, audit, tmp_path):
     assert code == 1
     assert "- actions run 70 attempt 1 log, 2 line(s) structural" in out
     assert "attempt 2" not in out
+
+
+def test_damaged_log_archive_is_a_gap_and_keeps_what_was_found(github, audit, tmp_path):
+    clean = _damaged_archive(tmp_path / "clean.zip", "ok\n")
+    github(actions__runs=[[1, [[70, 1]]]], **{"actions/runs/70/attempts/1/logs": clean})
+    code, out = audit("--github", SLUG)
+    assert code == 2
+    assert "| file contents and names | scanned |" in out
+    assert "1 unreadable (unreadable log archive)" in out
+    dirty = _damaged_archive(tmp_path / "dirty.zip", f"cd {HOME}work\n")
+    github(**{"actions/runs/70/attempts/1/logs": dirty})
+    code, out = audit("--github", SLUG)
+    assert code == 1
+    assert "- actions run 70 attempt 1 log, 1 line(s) structural" in out
+    assert "1 unreadable (unreadable log archive)" in out
 
 
 def test_runs_beyond_the_limit_are_counted_as_uncovered(github, audit, tmp_path):

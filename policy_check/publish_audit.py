@@ -27,8 +27,6 @@ from policy_check.rules._secret_scan import (
     git_output,
     iter_file_versions,
     list_commits,
-    parse_metadata,
-    printable,
     shallow_boundary,
 )
 
@@ -43,6 +41,8 @@ OUT_OF_REACH = (
     "edit histories of issues, PRs and comments (no REST API returns them; "
     "delete old revisions one by one in the web UI)",
     "wiki, discussions, projects, Actions artifacts and caches, release assets",
+    "text inside images, archives and other encoded files (only their raw bytes are searched), "
+    "and non-ASCII markers in files that are neither UTF-8 nor UTF-16",
     "commits that no ref reaches but GitHub still serves by SHA (for example after a force-push)",
 )
 
@@ -144,10 +144,6 @@ class Audit:
         self.objects: set[str] = set()      # scanned commits and annotated tags
         self.detached: list[str] = []       # tags whose target is not in any commit
 
-    def _name(self, name: str, fallback: str) -> str:
-        """A path or ref name can itself be the finding, so it is not always printable."""
-        return fallback if self.scanner.scan_text(name) else printable(name)
-
     def _text(self, where: str, text: str | None) -> None:
         for hit in self.scanner.scan_text(text or ""):
             self.findings.append(f"{where}:{hit.line} {hit.detector}")
@@ -167,7 +163,7 @@ class Audit:
             line.split(" ", 2)
             for line in git_output(
                 self.repo, "for-each-ref", "--format=%(objecttype) %(objectname) %(refname)"
-            ).decode("utf-8", "surrogateescape").splitlines()
+            ).decode("utf-8", "surrogateescape").split("\n") if line
         ]
         commits = list_commits(self.repo, "--all")
         gaps = []
@@ -210,40 +206,25 @@ class Audit:
                     pending.append(("tag", target.group(1).decode()))
                 elif target and target.group(2) != b"commit":
                     self.detached.append(oid)
-            people, message = parse_metadata(raw)
-            where = f"{kind} {oid[:12]}"
-            roles = [p.role for p in people if self.scanner.has_marker(f"{p.name} {p.email}")]
-            if roles:
-                self.findings.append(f"{where} {'+'.join(roles)} identity")
-            self._text(f"{where} message", message)
+            for place, detector in self.scanner.scan_metadata(raw):
+                self.findings.append(f"{kind} {oid[:12]} {place} {detector}")
         return f"identities and messages of {len(commits)} commits, {tags} annotated tags"
 
     def _scan_files(self, objects: ObjectReader, commits: list[str]) -> str:
-        first_seen: dict[str, str] = {}
-        versions = skipped = 0
+        versions = exempt = 0
 
         def watched():
-            nonlocal versions, skipped
+            nonlocal versions, exempt
             for commit, files in iter_file_versions(self.repo, commits):
-                for version in files:
-                    first_seen.setdefault(version.path, commit)
-                    if version.blob is not None:
-                        versions += 1
-                        skipped += self.scanner.skips(version.path)
+                kept = [version for version in files if version.blob is not None]
+                versions += len(kept)
+                exempt += sum(self.scanner.exempts(version.path) for version in kept)
                 yield commit, files
 
-        history = FileHistoryScan(objects, self.scanner)
+        history = FileHistoryScan(self.repo, objects, self.scanner, every_file=True)
         for hit in history.run(watched()):
-            path = self._name(hit.path, f"blob {hit.blob[:12]}")
-            self.findings.append(f"{hit.commit[:12]} {path}:{hit.line} {hit.detector}")
-        for path, commit in first_seen.items():
-            if not self.scanner.skips(path):
-                for hit in self.scanner.scan_text(path):
-                    self.findings.append(f"{commit[:12]} file name {hit.detector}")
-        return (
-            f"{versions} file versions in all refs; not read, as in R-21: {skipped} "
-            f"allow-listed or binary by extension, {len(history.undecodable)} not UTF-8"
-        )
+            self.findings.append(f"{hit.commit[:12]} {hit.place} {hit.detector}")
+        return f"{versions} file versions in all refs, {exempt} of them allow-listed and not read"
 
     def scan_github(self, slug: str, max_runs: int) -> None:
         base = f"repos/{slug}"
@@ -263,7 +244,7 @@ class Audit:
         missing = [(ref, oid) for ref, oid in rows if oid not in self.objects]
         if not missing:
             return SCANNED, f"all {len(rows)} refs are in the local scan"
-        names = ", ".join(self._name(ref, f"ref at {oid[:12]}") for ref, oid in missing[:5])
+        names = ", ".join(self.scanner.redact(ref) for ref, _oid in missing[:5])
         more = ", ..." if len(missing) > 5 else ""
         return PARTIAL, (
             f"{len(missing)} of {len(rows)} refs are not in this clone ({names}{more}); "
@@ -274,9 +255,10 @@ class Audit:
         columns = ", ".join(f".{field}" for field in fields)
         rows = _gh_rows(f"{base}/{endpoint}", f".[] | [.html_url, {columns}]")
         for url, *values in rows:
-            where = "/".join(str(url).split("/")[5:])     # drop scheme, host and owner/repo
+            # drop scheme, host and owner/repo
+            where = self.scanner.redact("/".join(str(url).split("/")[5:]))
             for field, value in zip(fields, values):
-                self._text(f"{self._name(where, endpoint)} {field}", value)
+                self._text(f"{where} {field}", value)
         return SCANNED, f"{len(rows)} entries"
 
     def _scan_reviews(self, base: str) -> tuple[str, str]:
@@ -310,15 +292,16 @@ class Audit:
         unread: dict[str, int] = {}
         for run, attempts in runs:
             for attempt in range(1, attempts + 1):
+                hits: dict[str, int] = {}
                 try:
-                    hits = self._scan_run_log(f"{base}/actions/runs/{run}/attempts/{attempt}/logs")
+                    self._scan_run_log(f"{base}/actions/runs/{run}/attempts/{attempt}/logs", hits)
+                    read += 1
                 except GitHubReadError as exc:
                     if str(exc) == "HTTP 410":
                         expired += 1
                     else:
                         unread[str(exc)] = unread.get(str(exc), 0) + 1
-                    continue
-                read += 1
+                # A damaged archive still counts what was read before the damage.
                 for detector, count in sorted(hits.items()):
                     self.findings.append(
                         f"actions run {run} attempt {attempt} log, {count} line(s) {detector}"
@@ -333,8 +316,7 @@ class Audit:
             return SCANNED, detail
         return (PARTIAL if read else NOT_SCANNED), detail
 
-    def _scan_run_log(self, endpoint: str) -> dict[str, int]:
-        counts: dict[str, int] = {}
+    def _scan_run_log(self, endpoint: str, counts: dict[str, int]) -> None:
         with tempfile.TemporaryFile() as archive:
             _gh([endpoint], stdout=archive)
             archive.seek(0)
@@ -344,9 +326,8 @@ class Audit:
                         with logs.open(member) as stream:
                             for hit in self.scanner.scan_lines(_log_lines(stream)):
                                 counts[hit.detector] = counts.get(hit.detector, 0) + 1
-            except (zipfile.BadZipFile, NotImplementedError, OSError) as exc:
+            except Exception as exc:    # damage surfaces as zlib, EOF, value, ... errors
                 raise GitHubReadError("unreadable log archive") from exc
-        return counts
 
 
 def _log_lines(stream) -> Iterator[str]:
@@ -399,6 +380,8 @@ def main(argv: list[str] | None = None) -> int:
 
     repo = Path(args.repo).resolve()
     try:
+        if git_output(repo, "rev-parse", "--show-prefix").strip():
+            raise AuditUsageError("--repo must be the top of the clone; all of it goes public")
         audit = Audit(repo, SecretScanner(load_scan_config(repo, args.config)))
         audit.scan_local()
     except (AuditUsageError, GitScanError) as exc:
