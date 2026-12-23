@@ -57,6 +57,8 @@ fix 時的 fix/example，R-12 顯示 outside scope。這不表示已驗證該類
 
 CLI 建立 PR context 時，實際 GitHub event 的 labels 優先；`labels: []` 也是
 已知值，會壓過命令列 `--pr-labels`。CLI labels 只在沒有 event label 值時 fallback。
+自 v1.0.20 起，reusable workflow 會另外讀取 PR 當下的 labels 取代 event 快照（快照可能
+早於補上的 label）；讀不到時沿用快照，報告抬頭註明實際來源。
 因此在 workflow 裡注入 `policy-exempt:branch-name` 不是正式命名支援，也不能
 當作已生效的豁免。此變更保留優先序，沒有擴大 CLI 覆蓋權。
 

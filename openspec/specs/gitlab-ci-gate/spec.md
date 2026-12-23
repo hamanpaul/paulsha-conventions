@@ -17,7 +17,7 @@ TBD - created by archiving change gitlab-internalization. Update Purpose after a
 
 #### Scenario: 非 MR pipeline 回退空 context
 - **WHEN** 既非 GitLab MR（無 `CI_MERGE_REQUEST_IID`）亦非 GitHub event
-- **THEN** `load_pr_meta()` 回 `{}`，PR 面向規則以「非 PR context」處理（與現行相同）
+- **THEN** `load_pr_meta()` 回 `{}`，PR 面向規則回報 skip（not evaluated），不回報 pass
 
 ### Requirement: changed_files 依 base 類型解析
 

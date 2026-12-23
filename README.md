@@ -331,6 +331,12 @@ python3 -m policy_check --repo .
 python3 -m policy_check --repo . --only R-01,R-02,R-03
 ```
 
+A bare run has no PR title, body, labels, or base, so the rules that need them
+(R-09, R-10, R-11, R-12, R-17, R-18) report `skip` and are counted under
+`skip (not evaluated)`, never under `pass`. A bare run therefore does not predict the
+CI verdict; use the preflight below for that. The report header names the tested
+revision and where the PR context and labels came from.
+
 #### 2. Local/offline preflight
 
 `policy-preflight` runs the policy gate and the repository-owned validation/test
@@ -553,7 +559,13 @@ publication boundary owned by #39.
 
 ```yaml
 name: Policy Check
-on: [pull_request]
+on:
+  pull_request:
+    types: [opened, synchronize, reopened, edited, labeled, unlabeled]
+
+concurrency:
+  group: policy-check-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
 
 jobs:
   policy:
@@ -565,6 +577,13 @@ jobs:
       policy_version: X.Y.Z        # example; use the version your pinned SHA corresponds to
       policy_engine_ref: aabbccddeeff0011223344556677889900aabbcc
 ```
+
+Keep all six `types`: GitHub's default three do not re-run the check when an exemption
+label is added or the PR title/body is corrected, so a fixed PR would stay red. The
+workflow also reads the PR's current labels instead of trusting the event snapshot. In
+a private repository its token may not be allowed to; it then uses the snapshot, and the
+report header says so. The full verdict is printed to the job log as well as the Step
+Summary, and each failed rule becomes an annotation.
 
 **GitLab merge_request gate (pip mode)** — the downstream `.project-policy.yml` declares pip mode so R-23 validates the "installed package version" against `policy_version` in lockstep; the GitLab merge-request pipeline loads MR context from `CI_MERGE_REQUEST_*`, and R-12 is marked NA on the GitLab path:
 
@@ -1004,6 +1023,11 @@ python3 -m policy_check --repo .
 python3 -m policy_check --repo . --only R-01,R-02,R-03
 ```
 
+裸跑沒有 PR 標題、內文、labels 與 base，需要這些資訊的規則（R-09、R-10、R-11、R-12、
+R-17、R-18）回報 `skip`，計入 `skip (not evaluated)`，不會算進 `pass`。因此裸跑結果
+不能預測 CI verdict，要預測請用下方的 preflight。報告抬頭會列出被測 revision，以及
+PR context 與 labels 的來源。
+
 #### 2. 本地／離線 Preflight
 
 `policy-preflight` 會依序執行 policy gate，以及 `.project-policy.yml`
@@ -1188,7 +1212,13 @@ stable launcher 另會錨定 active manifest digest，並在執行 current manag
 ```yaml
 # .github/workflows/policy-check.yml
 name: Policy Check
-on: [pull_request]
+on:
+  pull_request:
+    types: [opened, synchronize, reopened, edited, labeled, unlabeled]
+
+concurrency:
+  group: policy-check-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
 
 jobs:
   policy:
@@ -1207,8 +1237,13 @@ jobs:
 Workflow 會自動：
 - Checkout PR context
 - 從 `hamanpaul/paulsha-conventions` 取得 policy engine（含 PyYAML 依賴）
+- 重抓 PR 當下的 labels，不只信 event 觸發時的快照；private repo 的 token 可能無權讀取，
+  此時退回快照，報告抬頭會註明實際來源
 - 跑完整規則檢查
-- 在 GitHub Actions Summary 輸出結果
+- 把同一份完整結果寫進 job log 與 Step Summary，每條 FAIL 另發 annotation
+
+六個 `types` 都要保留：GitHub 預設的三個在補上豁免 label、或修正 PR 標題與內文之後不會
+重跑，修好的 PR 會停在紅燈。
 
 ##### GitLab merge_request gate（pip mode）
 
