@@ -198,11 +198,12 @@ R-19 reads workflow `run` lines statically. **Recognising a command is not evide
 |---|---|---|
 | Direct test command | `pytest`, `python -m pytest`, `python -m unittest`, `npm test`, `go test`, `cargo test`, `make test`, `ctest` | PASS |
 | Path-qualified python / pytest | `.venv/bin/python -m pytest`, `.venv/bin/python3.11 -m unittest`, `"$VENV/bin/pytest"` | PASS |
-| Wrapped in a known launcher | `uv run pytest`, `bash -c "pytest"`, `coverage run -m pytest` | WARN: unsupported form, execution **not confirmed**; FAIL under `r19.strict` |
+| Wrapped in a known launcher, or in a shell script passed to another program | `uv run pytest`, `bash -c "pytest"`, `coverage run -m pytest`, `docker run img sh -c "pytest"` | WARN: unsupported form, execution **not confirmed**; FAIL under `r19.strict` |
 | Install or mention only | `.venv/bin/pip install pytest`, `echo "run pytest"`, `grep pytest setup.cfg` | FAIL (a workflow whose only hit is a bare `pip install pytest` line or a comment stays WARN) |
 
 - Known launchers, a closed list: `uv`, `uvx`, `poetry`, `pipenv`, `pdm`, `hatch`, `tox`, `nox`, `env`, `bash`, `sh`, `time`, `timeout`, `xvfb-run`, `coverage`. If the workflow also has a directly recognised, unconditional test command, the unsupported form is not reported.
-- Not a shell parser: a test command split by a trailing `\`, placed on the same line as `if …; then`, run through `python -m coverage`, or written with a backslash path is not recognised and counts as no test command. Put it on one line of its own with a forward-slash path.
+- Not a shell parser. These count as no test command: a test command on the same line as `if …; then`, `python -m coverage`, interpreter options before `-m` (`python -u -m pytest`), a backslash path, an unquoted `${{ … }}` path, and `tox`, `nox`, `hatch test` or `docker run img pytest`, which do not name a command R-19 reads. Write the test command as its own command with a forward-slash path (`.venv/Scripts/python.exe -m pytest` works), and quote paths that contain `${{ … }}`.
+- Changed after 1.0.19: a test command inside a quoted script (`bash -c "a && pytest && b"`), or on a continuation line of an unlisted wrapper, used to PASS and is now the unsupported WARN. A repository with `r19.strict: true` therefore sees FAIL until a directly recognised test command exists. A `pip install \` whose next line is `pytest` no longer counts as a test run.
 - Rust repositories: an opt-in cargo cache workflow is in [`examples/workflows/rust-tests.yml`](examples/workflows/rust-tests.yml), explained in [`docs/rust-ci-cache.md`](docs/rust-ci-cache.md) (zh-tw).
 
 R-19's staged rollout can be made strict per repository:
@@ -753,11 +754,12 @@ R-19 靜態讀取 workflow 的 `run` 行。**辨識到指令不代表測試執�
 |---|---|---|
 | 直接的測試指令 | `pytest`、`python -m pytest`、`python -m unittest`、`npm test`、`go test`、`cargo test`、`make test`、`ctest` | PASS |
 | 帶路徑的 python／pytest | `.venv/bin/python -m pytest`、`.venv/bin/python3.11 -m unittest`、`"$VENV/bin/pytest"` | PASS |
-| 包在已知 launcher 內 | `uv run pytest`、`bash -c "pytest"`、`coverage run -m pytest` | WARN：不支援的形式，**未確認**測試執行；`r19.strict` 下 FAIL |
+| 包在已知 launcher，或交給其他程式的 shell 腳本內 | `uv run pytest`、`bash -c "pytest"`、`coverage run -m pytest`、`docker run img sh -c "pytest"` | WARN：不支援的形式，**未確認**測試執行；`r19.strict` 下 FAIL |
 | 只有安裝或提到測試工具 | `.venv/bin/pip install pytest`、`echo "run pytest"`、`grep pytest setup.cfg` | FAIL（workflow 只命中裸 `pip install pytest` 行或註解時維持 WARN） |
 
 - 已知 launcher 是固定清單：`uv`、`uvx`、`poetry`、`pipenv`、`pdm`、`hatch`、`tox`、`nox`、`env`、`bash`、`sh`、`time`、`timeout`、`xvfb-run`、`coverage`。workflow 另有可直接辨識且不帶條件的測試指令時，不再回報不支援的形式。
-- 不是 shell parser：測試指令以行尾 `\` 換行、與 `if …; then` 寫在同一行、經 `python -m coverage` 執行、或使用反斜線路徑時都不辨識，視為沒有測試指令。請寫成獨立一行並使用正斜線路徑。
+- 不是 shell parser，下列寫法視為沒有測試指令：與 `if …; then` 寫在同一行、`python -m coverage`、`-m` 前帶 interpreter 選項（`python -u -m pytest`）、反斜線路徑、未加引號的 `${{ … }}` 路徑，以及沒有寫出 R-19 可讀指令的 `tox`、`nox`、`hatch test`、`docker run img pytest`。請把測試指令寫成獨立指令並使用正斜線路徑（`.venv/Scripts/python.exe -m pytest` 可辨識），含 `${{ … }}` 的路徑請加引號。
+- 1.0.19 之後的變更：引號內腳本的測試指令（`bash -c "a && pytest && b"`），或清單外包裝程式續行上的測試指令，原本 PASS，現在是不支援形式的 WARN；設定 `r19.strict: true` 的 repo 因此會 FAIL，直到有可直接辨識的測試指令。`pip install \` 續接下一行 `pytest` 不再算執行測試。
 - Rust repo：opt-in 的 cargo 快取範本在 [`examples/workflows/rust-tests.yml`](examples/workflows/rust-tests.yml)，說明見 [`docs/rust-ci-cache.md`](docs/rust-ci-cache.md)。
 
 R-19 的分階段 rollout 可由各 repo 自行提前切換 strict：

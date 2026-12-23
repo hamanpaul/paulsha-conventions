@@ -140,9 +140,8 @@ def make_workflow_repo(root: Path, *runs: str) -> Path:
     return root
 
 
-def test_r19_accepts_downstream_venv_invocation_end_to_end(fixture_repo):
-    # The exact line from issue #83, through the real CLI on a real git repository.
-    repo = fixture_repo("ci-tests/venv-path-qualified")
+def run_cli(repo: Path) -> subprocess.CompletedProcess[str]:
+    """R-19 through the real CLI, with ``repo`` turned into a real git repository."""
     version = (ROOT / "VERSION").read_text(encoding="utf-8").strip()
     (repo / ".project-policy.yml").write_text(
         f"policy_profile: flat\npolicy_version: {version}\ncode_paths: []\n",
@@ -150,13 +149,31 @@ def test_r19_accepts_downstream_venv_invocation_end_to_end(fixture_repo):
     )
     subprocess.run(["git", "init", "-q", str(repo)], check=True)
     env = {k: v for k, v in os.environ.items() if not k.startswith(("GITHUB_", "CI_"))}
-    result = subprocess.run(
+    return subprocess.run(
         [sys.executable, "-m", "policy_check", "--repo", str(repo), "--only", "R-19"],
         cwd=ROOT, capture_output=True, text=True, env=env, check=False,
     )
+
+
+def test_r19_accepts_downstream_venv_invocation_end_to_end(fixture_repo):
+    # The exact line from issue #83.
+    result = run_cli(fixture_repo("ci-tests/venv-path-qualified"))
     assert result.returncode == 0, result.stdout + result.stderr
     assert "R-19 — pass" in result.stdout
     assert "ci.yml" in result.stdout
+
+
+def test_r19_does_not_block_tests_run_inside_a_container(tmp_path):
+    # Passed up to 1.0.19; an upgrade may warn about it but must not turn it red.
+    repo = make_workflow_repo(
+        tmp_path,
+        'docker run --rm -v "$PWD:/w" -w /w python:3.12 '
+        'sh -c "pip install -e .[test] && pytest -q && echo done"',
+    )
+    result = run_cli(repo)
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert "R-19 — warn" in result.stdout
+    assert "NOT confirmed: ci.yml:unit/step 1." in result.stdout
 
 
 @pytest.mark.parametrize(
@@ -173,6 +190,14 @@ def test_r19_accepts_downstream_venv_invocation_end_to_end(fixture_repo):
         ".venv/bin/pip install pytest && .venv/bin/python -m pytest",
         # A separator inside quotes belongs to the test command, it does not end it.
         'pytest -q -k "a; b"',
+        "pytest \\\n  -q tests",
+        ".venv/bin/python \\\n  -m pytest \\\n  # no arguments",
+        # Neither a comment nor an escaped backslash continues onto the next line.
+        "# see docs \\\npytest -q",
+        "echo a\\\\\npytest -q",
+        ".venv/Scripts/python.exe -m pytest",
+        ".venv/Scripts/pytest.exe -q",
+        '"${{ github.workspace }}/.venv/bin/python" -m pytest',
     ],
 )
 def test_r19_recognises_direct_test_command(tmp_path, run):
@@ -193,6 +218,12 @@ def test_r19_recognises_direct_test_command(tmp_path, run):
         "uv tool install pytest",
         "poetry add --group test pytest",
         "pipenv install pytest",
+        ".venv/Scripts/pip.exe install pytest",
+        "uv pip install \"pytest; python_version < '4'\"",
+        # One command over several lines is still that command.
+        ".venv/bin/pip install \\\n  ruff \\\n  pytest",
+        "uv pip install \\\n  -e git+https://example.com/x#egg=x \\\n  pytest",
+        "echo \\\n  pytest",
         # Naming a test tool is not running it, launcher or not.
         'echo "run pytest"',
         'echo "first; pytest -q; done"',
@@ -204,6 +235,12 @@ def test_r19_recognises_direct_test_command(tmp_path, run):
         "env | grep pytest",
         "uv run ruff check pytest",
         "uvx --with pytest ruff check .",
+        "uvx -w pytest ruff check .",
+        "uv run --only-group pytest mkdocs build",
+        "uv run --no-group pytest ruff check .",
+        'echo bash -c "pytest"',
+        'docker run img sh -c "echo pytest"',
+        'docker run img sh -c "pip install pytest"',
         'bash -c "echo pytest"',
         'bash -c "pip install pytest"',
         "bash scripts/pytest",
@@ -247,6 +284,24 @@ UNSUPPORTED_FORMS = [
     'xvfb-run -a -s "-screen 0 1024x768x24" pytest',
     ".venv/bin/coverage run --source src -m pytest",
     "uv run coverage run -m unittest discover",
+    # ``-p`` takes a value for uv, but not for coverage or time.
+    "uv run -p python3.12 pytest",
+    "coverage run -p -m pytest",
+    "time -p pytest",
+    "uv run --only-group test pytest -q",
+    "uv run --env-file .env --with-requirements requirements-dev.txt pytest",
+    "coverage run --data-file .cov --omit setup.py -m pytest",
+    "uv run \\\n  pytest",
+    # A script handed to another program, or a wrapper outside the list that used to pass.
+    'docker exec app sh -c "pytest -q"',
+    'docker compose exec -T app sh -c "cd /app; pytest -q; coverage xml"',
+    'docker run img sh -c "cd /app && \\\n  pytest -q && \\\n  coverage xml"',
+    'timeout 600 docker run img bash -c "make deps && make test && make lint"',
+    'nix develop -c bash -c "true && cargo test && true"',
+    'su ci -c "cd /src && pytest -q && true"',
+    'eval "cd a; pytest; cd -"',
+    'echo "result: $(cd pkg && pytest -q && echo ok)"',
+    "docker run --rm \\\n  python:3.12 \\\n  pytest -q",
 ]
 
 
@@ -268,6 +323,38 @@ def test_r19_recognised_command_outweighs_unsupported_form(tmp_path):
     repo = make_workflow_repo(tmp_path, "uv run pytest", ".venv/bin/pytest")
     result = get_rule().check(make_ctx(repo, config={"r19": {"strict": True}}))
     assert result.status == Status.PASS
+
+
+def test_r19_multi_line_install_is_not_a_test_run(tmp_path):
+    install = "pip install \\\n  ruff \\\n  pytest"
+    result = get_rule().check(make_ctx(make_workflow_repo(tmp_path, install)))
+    assert result.status == Status.WARN
+    assert "安裝行" in result.detail
+
+
+def test_r19_multi_line_install_adds_no_noise_next_to_real_tests(tmp_path):
+    repo = make_workflow_repo(tmp_path, "pip install \\\n  ruff \\\n  pytest", "pytest -q")
+    result = get_rule().check(make_ctx(repo, config={"r19": {"strict": True}}))
+    assert result.status == Status.PASS
+
+
+@pytest.mark.parametrize(
+    ("condition", "high_risk"),
+    [("steps.cache.outputs.cache-hit != 'true'", True), ("github.event_name == 'push'", False)],
+)
+def test_r19_unsupported_form_keeps_the_condition_notice(tmp_path, condition, high_risk):
+    repo = make_workflow_repo(tmp_path, "timeout 900 cargo test")
+    path = repo / ".github" / "workflows" / "ci.yml"
+    workflow = yaml.safe_load(path.read_text(encoding="utf-8"))
+    steps = workflow["jobs"]["unit"]["steps"]
+    steps[0]["if"] = condition
+    steps.insert(0, {"id": "cache", "uses": "actions/cache@v4"})
+    path.write_text(yaml.safe_dump(workflow), encoding="utf-8")
+
+    result = get_rule().check(make_ctx(repo))
+    assert result.status == Status.WARN
+    assert "unsupported" in result.detail and "帶 if 條件" in result.detail
+    assert ("可被靜默跳過的高風險樣式" in result.detail) is high_risk
 
 
 def test_r19_unsupported_form_does_not_hide_other_findings(tmp_path):
