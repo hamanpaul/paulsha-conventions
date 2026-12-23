@@ -27,6 +27,9 @@ Do not copy resolver or gate logic into this skill. In developer source mode
 the wrapper delegates to the adjacent canonical checkout. In deployed mode it
 delegates to the stable runtime launcher, which selects the exact installed
 release requested by the target manifest and never falls back to `current`.
+Both accept the same options below, and both print one `selection:` line with
+the source, exact version, artifact, and the reason for each choice. Read it
+before trusting a verdict.
 
 ## Workflow
 
@@ -66,12 +69,52 @@ release requested by the target manifest and never falls back to `current`.
    threads afterward; do not use a green remote run to excuse a failed local
    preflight.
 
+## Choosing the engine
+
+Without options the target repository decides, and a missing or mismatched
+engine is a failure, never a substitute.
+
+- **Version**: `--conventions-version X.Y.Z`, else the manifest's
+  `policy_version`, else an error. An explicit version that differs from the pin
+  applies to this run only, changes nothing on disk, and ends with
+  `PREFLIGHT PASS (override: X; repo pins Y)`. That is not the pinned gate: do
+  not report it as one.
+- **Source**: detected from the target's `conventions_engine.repo`, its
+  `reusable-policy-check.yml` workflow reference, or a GitLab
+  `include: project: <group>/<name>-conventions`. No reference means the running
+  distribution. A source installed as another distribution is run through that
+  distribution's own launcher. Conflicting references are an error. Name one with
+  `--conventions-source` (installed distribution name, `owner/repo`, or https URL).
+- **Not installed**: install that release bundle, or add `--fetch-engine` to allow
+  a verified checkout of the exact release tag. Nothing is fetched because a
+  target repository merely declares a source; name it with `--conventions-source`.
+- **Offline**: `--fetch-engine --offline` uses only what an earlier
+  `--fetch-engine` run cached and otherwise fails.
+
+```bash
+# another version for this run only
+preflight.sh --conventions-version X.Y.Z --pr-title "<title>" --pr-body-file <body.md>
+
+# a repository that has not adopted conventions: built-in minimal config, policy only
+preflight.sh --conventions-version X.Y.Z --policy-only --pr-title "<title>" --pr-body-file <body.md>
+
+# the same, with rules and steps from a manifest kept outside the repository
+preflight.sh --conventions-version X.Y.Z --project-config <manifest.yml> \
+  --pr-title "<title>" --pr-body-file <body.md>
+```
+
+In a repository without a manifest, R-08, R-13, and R-14 are reported as not
+evaluated; every other rule is judged as usual and may fail. Selecting a version
+other than the pin, or checking such a repository, needs an engine of 1.0.20 or
+newer.
+
 ## Modes
 
 - `--offline`: no network-capable engine resolver operation; manual PR
   metadata is required. The skill-owned source engine is already local.
 - `--policy-only`: explicitly run only policy. This is also the only allowed
-  skill mode when the target repo has not declared `preflight.steps`.
+  skill mode when neither the target repo nor a `--project-config` declares
+  `preflight.steps`.
 - `--skip-tests`: skip only steps declared with `kind: tests`.
 - `PSC_PREFLIGHT_PYTHON`: optional Python interpreter used to start the
   canonical engine. Project test interpreters belong in each step's `argv`.

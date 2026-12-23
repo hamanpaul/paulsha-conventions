@@ -33,6 +33,15 @@ def not_evaluated(rule_id: str, missing: str) -> RuleResult:
     return RuleResult(rule_id, Status.SKIP, f"{missing} absent — not evaluated.")
 
 
+def not_adopted(rule_id: str) -> RuleResult:
+    """規則檢查的是導入 conventions 才會有的檔案；未導入的 repo 沒有可評估的對象。"""
+    return RuleResult(
+        rule_id,
+        Status.SKIP,
+        "repository has not adopted conventions — not evaluated.",
+    )
+
+
 @dataclass
 class RuleContext:
     repo_root: Path
@@ -54,6 +63,8 @@ class RuleContext:
     pr_base_sha: Optional[str] = None              # diff base commit（provider 提供時）
     context_source: str = "none"                   # PR context 的來源，供報告呈現
     labels_source: str = "none"                    # labels 的來源，供報告呈現
+    adopted: bool = True                           # False：config 來自 repo 外部，repo 沒有 manifest
+    selected_engine: Optional[str] = None          # repo 外部指定的引擎版本；None＝依 policy_version
 
     @property
     def has_pr_context(self) -> bool:

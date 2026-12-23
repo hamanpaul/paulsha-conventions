@@ -41,7 +41,7 @@ R-12（分支來源）的 `main` + `feature/*`/`wt/*` 慣例為 hamanpaul 專屬
 
 ### Requirement: R-23 pip-mode attestation（fail-closed）
 
-R-23 SHALL 支援顯式 `conventions_engine.mode`：`pip` 時比對已安裝 `policy-check` distribution 版本 ↔ `policy_version`，且求值序上 `mode == "pip"` 先判、獨立於 `conventions_engine.repo`（repo 未設也照跑、不早退 NA）。版本比對用 PEP 440 正規化（policy `-fix.N` ↔ `.postN`）。GitHub 的 `workflow`（預設/未設）路徑行為不變。
+R-23 SHALL 支援顯式 `conventions_engine.mode`：`pip` 時比對已安裝 `policy-check` distribution 版本 ↔ `policy_version`，且求值序上 `mode == "pip"` 先判、獨立於 `conventions_engine.repo`（repo 未設也照跑、不早退 NA）。版本比對用 PEP 440 正規化（policy `-fix.N` ↔ `.postN`）。引擎由 repo 外部指定且不同於 `policy_version` 時，已安裝版本不是 repo 自己的 pin，R-23 SHALL 回報 not evaluated。GitHub 的 `workflow`（預設/未設）路徑行為不變。
 
 #### Scenario: 已安裝版本相符則 PASS
 - **WHEN** `mode: pip` 且已安裝 `policy-check` 版本正規化後等於 `policy_version`（含 `-fix.N`↔`.postN`）
@@ -50,6 +50,10 @@ R-23 SHALL 支援顯式 `conventions_engine.mode`：`pip` 時比對已安裝 `po
 #### Scenario: 版本不符則 FAIL
 - **WHEN** `mode: pip` 且已安裝版本與 `policy_version` 不符
 - **THEN** R-23 FAIL
+
+#### Scenario: 引擎由外部指定
+- **WHEN** `mode: pip` 且該次執行以 `--engine-version` 指定不同於 `policy_version` 的引擎
+- **THEN** R-23 回報 skip（not evaluated），不回報 pass 或 fail
 
 #### Scenario: 套件未安裝 fail-closed
 - **WHEN** `mode: pip` 但 `policy-check` 未安裝（`PackageNotFoundError`）

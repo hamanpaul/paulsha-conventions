@@ -10,14 +10,16 @@ import subprocess
 import sys
 import tempfile
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path, PurePosixPath
 from typing import Any, Mapping, Sequence
+from urllib.parse import urlsplit
 
 import yaml
 
 from policy_check import config as policy_config
 from policy_check.identity import DistributionIdentity, IdentityError, identity
+from policy_check.runtime_bundle import manager as runtime_manager
 from policy_check.runtime_bundle.integrity import (
     BundleError,
     load_and_verify_bundle,
@@ -37,6 +39,14 @@ REMOTE_WORKFLOW_RE = re.compile(
 DEFAULT_STEP_TIMEOUT = 300
 POLICY_TIMEOUT = 300
 MANIFEST_SCHEMA = 1
+# Runs a source engine from its own checkout (the working directory) with
+# distribution metadata of the checkout's version ahead of whatever policy-check
+# the interpreter has installed. sys.path rather than PYTHONPATH, so commands the
+# engine spawns for the target repository do not inherit it.
+SOURCE_ENGINE_BOOT = (
+    "import runpy, sys; sys.path.insert(0, sys.argv.pop(1)); "
+    "runpy.run_module('policy_check', run_name='__main__', alter_sys=True)"
+)
 
 
 class PreflightUsageError(ValueError):
@@ -88,6 +98,19 @@ class EngineIdentity:
     kind: str
     display: str
     root: Path | None
+    artifact: str = ""
+    version: str | None = None
+
+
+@dataclass(frozen=True)
+class EngineRequest:
+    """Which engine this run asks for, before it is known where to get it."""
+
+    source: runtime_manager.SourceChoice
+    version: runtime_manager.VersionChoice
+    runtime_root: Path
+    # False: the repository alone decides, exactly as without these options.
+    explicit: bool
 
 
 def _sanitized_env(extra: Mapping[str, str] | None = None) -> dict[str, str]:
@@ -466,6 +489,13 @@ def _is_canonical_checkout(repo_root: Path) -> bool:
     return remote.returncode == 0 and normalized_remote in _identity().remote_urls()
 
 
+def _checkout_version(root: Path) -> str | None:
+    version_file = root / "VERSION"
+    if not version_file.is_file():
+        return None
+    return version_file.read_text(encoding="utf-8").strip() or None
+
+
 def _source_engine(
     engine_root: Path,
     config: Mapping[str, Any],
@@ -495,7 +525,11 @@ def _source_engine(
     expected = str(config.get("policy_version") or "").strip()
     if actual != expected:
         raise PreflightGateError(
-            f"source engine VERSION mismatch: expected {expected!r}, got {actual!r}"
+            f"source engine VERSION mismatch: expected {expected!r}, got {actual!r}; "
+            "no other engine is used instead. Pass "
+            f"--conventions-version {expected} to use an installed runtime of the "
+            "pinned version (with --fetch-engine also a verified source checkout), or "
+            f"--conventions-version {actual} to override the pin for this run only"
         )
     status = _run_or_error(
         ["git", "status", "--porcelain", "--untracked-files=all"],
@@ -515,6 +549,8 @@ def _source_engine(
         "source",
         f"{display_prefix}:{engine_repo}@{head}",
         engine_root,
+        artifact=f"source-checkout@{head}",
+        version=actual,
     )
 
 
@@ -569,14 +605,19 @@ def _git_value(repo: Path, *args: str) -> str:
     return _run_or_error(["git", *args], cwd=repo, timeout=60).stdout.strip()
 
 
-def _manifest_payload(engine_repo: str, sha: str, checkout: Path) -> dict[str, Any]:
-    return {
+def _manifest_payload(
+    engine_repo: str, sha: str, checkout: Path, url: str | None = None
+) -> dict[str, Any]:
+    payload = {
         "schema_version": MANIFEST_SCHEMA,
         "engine_repo": engine_repo,
         "commit": sha,
         "tree": _git_value(checkout, "rev-parse", "HEAD^{tree}"),
         "checkout": "repo",
     }
+    if url is not None:
+        payload["url"] = url
+    return payload
 
 
 def _manifest_digest(payload: Mapping[str, Any]) -> str:
@@ -589,7 +630,9 @@ def _manifest_digest(payload: Mapping[str, Any]) -> str:
     return hashlib.sha256(encoded).hexdigest()
 
 
-def _verify_cache(artifact: Path, engine_repo: str, sha: str) -> Path | None:
+def _verify_cache(
+    artifact: Path, engine_repo: str, sha: str, url: str | None = None
+) -> Path | None:
     manifest_path = artifact / "manifest.json"
     checkout = artifact / "repo"
     if not manifest_path.is_file() or not checkout.is_dir():
@@ -610,6 +653,7 @@ def _verify_cache(artifact: Path, engine_repo: str, sha: str) -> Path | None:
         or payload.get("engine_repo") != engine_repo
         or payload.get("commit") != sha
         or payload.get("checkout") != "repo"
+        or payload.get("url") != url
     ):
         return None
     try:
@@ -648,9 +692,36 @@ def _cache_artifact(cache_dir: Path, engine_repo: str, sha: str) -> Path:
     return artifact
 
 
-def _populate_cache(cache_dir: Path, engine_repo: str, sha: str) -> Path:
-    remote_base = _identity().remote_base
-    artifact = _cache_artifact(cache_dir, engine_repo, sha)
+def _hosted_cache_dir(cache_dir: Path, url: str) -> Path:
+    """Cache directory of one engine repository on one host.
+
+    The leading "@" cannot start an owner, so these entries never meet the
+    host-less `<owner>/<repo>` ones used for workflow pins.
+    """
+    parts = urlsplit(url)
+    segments = parts.path.strip("/").split("/")
+    if (
+        re.fullmatch(r"[A-Za-z0-9.-]+(?::\d+)?", parts.netloc) is None
+        or len(segments) < 2
+        or any(
+            re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9_.-]*", segment) is None
+            for segment in segments
+        )
+    ):
+        raise PreflightGateError("unsafe engine repository URL")
+    host = parts.netloc.lower().replace(":", "_")
+    return cache_dir.resolve() / f"@{host}" / Path(*segments)
+
+
+def _populate_cache(
+    cache_dir: Path, engine_repo: str, sha: str, url: str | None = None
+) -> Path:
+    if url is None:
+        artifact = _cache_artifact(cache_dir, engine_repo, sha)
+        remote = f"{_identity().remote_base.rstrip('/')}/{engine_repo}.git"
+    else:
+        artifact = _hosted_cache_dir(cache_dir, url) / sha
+        remote = f"{url}.git"
     if artifact.exists():
         raise PreflightGateError(
             f"invalid cache artifact already exists for {engine_repo}@{sha}; remove it explicitly"
@@ -668,7 +739,7 @@ def _populate_cache(cache_dir: Path, engine_repo: str, sha: str) -> Path:
                 "remote",
                 "add",
                 "origin",
-                f"{remote_base.rstrip('/')}/{engine_repo}.git",
+                remote,
             ],
             cwd=temp_root,
             timeout=60,
@@ -685,7 +756,7 @@ def _populate_cache(cache_dir: Path, engine_repo: str, sha: str) -> Path:
         )
         if _git_value(checkout, "rev-parse", "HEAD") != sha:
             raise PreflightGateError("fetched engine did not resolve to the requested SHA")
-        payload = _manifest_payload(engine_repo, sha, checkout)
+        payload = _manifest_payload(engine_repo, sha, checkout, url)
         (temp_root / "manifest.json").write_text(
             json.dumps(
                 {"payload": payload, "sha256": _manifest_digest(payload)},
@@ -697,10 +768,123 @@ def _populate_cache(cache_dir: Path, engine_repo: str, sha: str) -> Path:
             encoding="utf-8",
         )
         os.replace(temp_root, artifact)
-    verified = _verify_cache(artifact, engine_repo, sha)
+    verified = _verify_cache(artifact, engine_repo, sha, url)
     if verified is None:
         raise PreflightGateError("new engine cache failed verification")
     return verified
+
+
+def _resolve_release_tag(source: runtime_manager.EngineSource, version: str, cwd: Path) -> str:
+    """Full commit SHA the release tag points at on the source remote right now."""
+    ref = f"refs/tags/v{version}"
+    try:
+        result = _run_command(
+            ["git", "ls-remote", f"{source.url}.git", ref, f"{ref}^{{}}"],
+            cwd=cwd,
+            timeout=60,
+            env=_sanitized_env({"GIT_TERMINAL_PROMPT": "0"}),
+        )
+    except (OSError, UnicodeError, subprocess.TimeoutExpired) as exc:
+        raise PreflightGateError(f"cannot query {source.label()} for tag v{version}") from exc
+    if result.returncode != 0:
+        raise PreflightGateError(
+            f"cannot reach {source.label()} to resolve tag v{version} "
+            "(no network, no access, or no such repository)"
+        )
+    refs = {
+        name: sha
+        for sha, separator, name in (
+            line.partition("\t") for line in result.stdout.splitlines()
+        )
+        if separator
+    }
+    commit = refs.get(f"{ref}^{{}}") or refs.get(ref)
+    if commit is None:
+        raise PreflightGateError(f"{source.label()} has no release tag v{version}")
+    if FULL_SHA_RE.fullmatch(commit) is None:
+        raise PreflightGateError(f"tag v{version} did not resolve to a full SHA")
+    return commit
+
+
+def _recorded_commit(
+    record: Path, source: runtime_manager.EngineSource, version: str
+) -> str | None:
+    """Commit an earlier verified fetch bound to this version, None if never fetched."""
+    if not os.path.lexists(record):
+        return None
+    problem = PreflightGateError(
+        f"cached release record is invalid: {record}; inspect and remove that file"
+    )
+    try:
+        envelope = json.loads(record.read_text(encoding="utf-8"))
+        payload = envelope["payload"]
+        commit = payload["commit"]
+        intact = (
+            envelope["sha256"] == _manifest_digest(payload)
+            and payload["url"] == source.url
+            and payload["version"] == version
+            and FULL_SHA_RE.fullmatch(commit) is not None
+        )
+    except (OSError, UnicodeError, ValueError, KeyError, TypeError) as exc:
+        raise problem from exc
+    if not intact:
+        raise problem
+    return commit
+
+
+def _fetched_engine(
+    source: runtime_manager.EngineSource,
+    version: str,
+    *,
+    offline: bool,
+    cache_dir: Path,
+) -> EngineIdentity:
+    """Verified source checkout of one release, from the cache or the network."""
+    directory = _hosted_cache_dir(cache_dir, str(source.url))
+    record = directory / f"v{version}.json"
+    commit = _recorded_commit(record, source, version)
+    if offline:
+        if commit is None:
+            raise PreflightGateError(
+                f"offline engine missing: {source.label()} {version} is not cached; "
+                "run once online with --fetch-engine"
+            )
+    else:
+        directory.mkdir(parents=True, exist_ok=True)
+        resolved = _resolve_release_tag(source, version, directory)
+        if commit is not None and commit != resolved:
+            raise PreflightGateError(
+                f"tag v{version} of {source.label()} moved: cached {commit}, "
+                f"remote now {resolved}; refusing both"
+            )
+        commit = resolved
+    checkout = _verify_cache(directory / commit, source.repo, commit, source.url)
+    if checkout is None:
+        if offline:
+            raise PreflightGateError(
+                f"offline engine unusable: cached {source.label()} {version} "
+                f"({commit}) is missing or fails verification"
+            )
+        checkout = _populate_cache(cache_dir, source.repo, commit, source.url)
+    if not (checkout / "policy_check" / "__main__.py").is_file():
+        raise PreflightGateError(f"{source.label()}@{commit} is not a policy engine")
+    actual = _checkout_version(checkout)
+    if actual != version:
+        raise PreflightGateError(
+            f"tag v{version} of {source.label()} contains VERSION {actual!r}"
+        )
+    if not record.exists():
+        payload = {"url": source.url, "version": version, "commit": commit}
+        runtime_manager._write_json_atomic(
+            record, {"payload": payload, "sha256": _manifest_digest(payload)}
+        )
+    return EngineIdentity(
+        "source",
+        f"{source.repo}@{commit}",
+        checkout,
+        artifact=f"cache@{commit}",
+        version=version,
+    )
 
 
 def _installed_manifest_engine(
@@ -719,7 +903,8 @@ def _installed_manifest_engine(
     expected = str(config.get("policy_version") or "").strip()
     if manifest.get("policy_version") != expected:
         raise PreflightGateError(
-            f"installed manifest version mismatch: need {expected}"
+            f"installed manifest version mismatch: need {expected}, "
+            f"the launcher supplied {manifest.get('policy_version')}"
         )
     installed = _installed_version()
     if not _version_matches(installed, expected):
@@ -749,6 +934,10 @@ def _installed_manifest_engine(
             f"{manifest['release_tag']}@{manifest['release_commit']}"
         ),
         None,
+        artifact=(
+            f"installed-bundle {manifest['release_tag']}@{manifest['release_commit']}"
+        ),
+        version=expected,
     )
 
 
@@ -813,22 +1002,266 @@ def _resolve_engine(
     if mode == "pip":
         if not _version_matches(installed, policy_version):
             raise PreflightGateError(
-                f"installed policy-check version mismatch: need {policy_version}"
+                f"installed policy-check version mismatch: need {policy_version}, "
+                f"got {installed}; pass --conventions-version {policy_version} to use an "
+                "installed runtime of it, or --fetch-engine for a verified source checkout"
             )
-        return EngineIdentity("installed", f"policy-check=={installed}", None)
+        return _pip_engine(installed)
     engine_repo, sha = _workflow_pin(repo_root, config)
+    own_repo = _identity().engine_repo
+    if engine_repo != own_repo:
+        # A target repository must not be able to make this machine fetch and run
+        # code from a repository of its choosing.
+        raise PreflightGateError(
+            f"workflow pins an engine from {engine_repo}, but the running "
+            f"distribution is {own_repo}; name the source yourself with "
+            "--conventions-source to use it"
+        )
     artifact = _cache_artifact(cache_dir, engine_repo, sha)
     cached = _verify_cache(artifact, engine_repo, sha)
     if cached is not None:
-        return EngineIdentity("source", f"{engine_repo}@{sha}", cached)
+        return _workflow_engine(engine_repo, sha, cached)
     if offline and _version_matches(installed, policy_version):
-        return EngineIdentity("installed", f"policy-check=={installed}", None)
+        return _pip_engine(installed)
     if offline:
         raise PreflightGateError(
             f"offline artifact missing: repo={engine_repo} sha={sha} version={policy_version}"
         )
     checkout = _populate_cache(cache_dir, engine_repo, sha)
-    return EngineIdentity("source", f"{engine_repo}@{sha}", checkout)
+    return _workflow_engine(engine_repo, sha, checkout)
+
+
+def _pip_engine(installed: str | None) -> EngineIdentity:
+    return EngineIdentity(
+        "installed",
+        f"policy-check=={installed}",
+        None,
+        artifact=f"pip policy-check=={installed}",
+        version=installed,
+    )
+
+
+def _workflow_engine(engine_repo: str, sha: str, checkout: Path) -> EngineIdentity:
+    return EngineIdentity(
+        "source",
+        f"{engine_repo}@{sha}",
+        checkout,
+        artifact=f"cache@{sha}",
+        version=_checkout_version(checkout),
+    )
+
+
+def _deployed_root() -> Path | None:
+    """Runtime root when this interpreter is an installed release's venv."""
+    prefix = Path(sys.prefix)
+    if prefix.name == "venv" and prefix.parent.parent.name == "releases":
+        return prefix.parent.parent.parent
+    return None
+
+
+def _available_versions(engine_source: str | None, runtime_root: Path) -> list[str]:
+    versions = set(runtime_manager.installed_versions(runtime_root))
+    if engine_source:
+        versions.add(_checkout_version(Path(engine_source).expanduser()) or "")
+    else:
+        versions.add(re.sub(r"\.post(\d+)$", r"-fix.\1", _installed_version() or ""))
+    return sorted(
+        filter(runtime_manager.VERSION_RE.fullmatch, versions),
+        key=runtime_manager._version_key,
+    )
+
+
+def _load_config(repo_root: Path, project_config: Path | None) -> dict[str, Any] | None:
+    """Manifest in effect; None when the repository has none and none was supplied."""
+    if project_config is not None:
+        return policy_config.load_external(repo_root, project_config)
+    try:
+        return policy_config.load(repo_root)
+    except policy_config.MissingManifestError:
+        return None
+
+
+def _engine_request(
+    args: argparse.Namespace,
+    repo_root: Path,
+    config: Mapping[str, Any] | None,
+    project_config: Path | None,
+) -> EngineRequest:
+    """Decide source and version, or hand the run to the source's own launcher."""
+    adopted = config is not None and project_config is None
+    own = runtime_manager.own_source()
+    runtime_root = _deployed_root() or runtime_manager._default_root()
+    source = runtime_manager.resolve_source(
+        repo_root, args.conventions_source, own, runtime_root, project_config
+    )
+    pin = None
+    if config is not None:
+        name = (
+            policy_config.config_path(repo_root).name
+            if project_config is None
+            else f"--project-config {project_config.name}"
+        )
+        pin = (str(config.get("policy_version") or ""), name)
+        engine = config.get("conventions_engine")
+        configured = engine.get("repo") if isinstance(engine, dict) else None
+        # The selector reads declarations without a YAML parser; whatever only the
+        # real parser can see must stop the run, not be ignored.
+        if configured and configured != source.source.repo:
+            raise PreflightUsageError(
+                f"{name} declares conventions_engine.repo {configured!r}, but the "
+                f"selected source is {source.source.label()} ({source.basis})"
+            )
+    if not source.own:
+        runtime = runtime_manager.find_runtime(source.source, runtime_root)
+        if runtime is not None:
+            runtime_manager.delegate(
+                runtime, repo_root, args, _launcher_arguments(args), pin[0] if pin else None
+            )
+        if not (source.explicit and args.fetch_engine):
+            raise PreflightUsageError(
+                runtime_manager.missing_source_message(source, own, runtime_root)
+            )
+        if source.source.url is None:
+            base = str(own.url).removesuffix(f"/{own.repo}")
+            source = replace(
+                source,
+                source=replace(source.source, url=f"{base}/{source.source.repo}"),
+            )
+    version = runtime_manager.choose_version(
+        args.conventions_version,
+        pin,
+        adopted=adopted,
+        available=(
+            _available_versions(args.engine_source, runtime_root) if source.own else ()
+        ),
+    )
+    runtime_manager.require_external_selection_support(version)
+    return EngineRequest(
+        source,
+        version,
+        runtime_root,
+        explicit=not adopted
+        or args.fetch_engine
+        or args.conventions_version is not None
+        or args.conventions_source is not None,
+    )
+
+
+def _launcher_arguments(args: argparse.Namespace) -> list[str]:
+    """This run's options for another launcher.
+
+    `--repo` and the engine authority options are the launcher's own business, and
+    the selection options are added by the caller only if the launcher knows them.
+    """
+    arguments = [
+        f"--{name.replace('_', '-')}={value}"
+        for name in (
+            "pr",
+            "pr_title",
+            "pr_body_file",
+            "pr_labels",
+            "base",
+            "head",
+            "repo_visibility",
+            "cache_dir",
+        )
+        if (value := getattr(args, name)) is not None
+    ]
+    arguments.extend(
+        f"--{name.replace('_', '-')}"
+        for name in ("offline", "skip_tests", "policy_only")
+        if getattr(args, name)
+    )
+    return arguments
+
+
+def _uses_designated_engine(
+    args: argparse.Namespace,
+    repo_root: Path,
+    config: Mapping[str, Any],
+    request: EngineRequest,
+) -> bool:
+    """Whether the repository's own engine reference, or the calling skill or launcher,
+    already designates the requested engine.
+
+    Always true without an external choice, even if resolving it then fails: a
+    mismatch against the pin must never quietly turn into another engine.
+    """
+    version = request.version
+    if not request.source.own:
+        return False
+    if args.installed_manifest or not request.explicit:
+        return True
+    if args.engine_source:
+        return (
+            _checkout_version(Path(args.engine_source).expanduser()) == version.version
+        )
+    if not version.adopted or version.override or _deployed_root() is not None:
+        return False
+    engine = config.get("conventions_engine")
+    if isinstance(engine, dict) and engine.get("mode") == "pip":
+        return _version_matches(_installed_version(), version.version)
+    if (repo_root / ".github" / "workflows" / "policy-check.yml").is_file():
+        return True
+    return _self_engine(repo_root, config) is not None
+
+
+def _selected_engine(
+    args: argparse.Namespace,
+    repo_root: Path,
+    request: EngineRequest,
+    cache_dir: Path,
+) -> EngineIdentity:
+    """Engine for an external choice: installed first, then the verified cache."""
+    source, version = request.source, request.version.version
+    if source.own:
+        installed = _installed_version()
+        if not args.engine_source and _version_matches(installed, version):
+            return _pip_engine(installed)
+        if runtime_manager.release_present(request.runtime_root, version):
+            runtime_manager.run_release(
+                request.runtime_root,
+                repo_root,
+                source,
+                request.version,
+                args,
+                _launcher_arguments(args),
+            )
+    if not args.fetch_engine:
+        raise PreflightGateError(
+            runtime_manager.missing_engine_message(
+                source.source, version, request.runtime_root
+            )
+        )
+    return _fetched_engine(
+        source.source, version, offline=args.offline, cache_dir=cache_dir
+    )
+
+
+def _selection_line(request: EngineRequest, engine: EngineIdentity | None) -> str:
+    version, basis = request.version.version, request.version.basis
+    if engine is not None and engine.version and not _version_matches(
+        engine.version, version
+    ):
+        basis = f"workflow policy_engine_ref; the repository declares {version}"
+        version = engine.version
+    return runtime_manager.selection_line(
+        request.source.source,
+        request.source.basis,
+        version,
+        basis,
+        engine.artifact if engine is not None else "unresolved",
+    )
+
+
+def _write_engine_metadata(directory: Path, version: str) -> None:
+    dist_info = directory / f"policy_check-{_normalized_version(version)}.dist-info"
+    dist_info.mkdir(parents=True)
+    (dist_info / "METADATA").write_text(
+        "Metadata-Version: 2.1\nName: policy-check\n"
+        f"Version: {_normalized_version(version)}\n",
+        encoding="utf-8",
+    )
 
 
 def _gate_result(name: str, status: str, started: float, detail: str = "") -> None:
@@ -860,18 +1293,23 @@ def _run_policy(
     repo_root: Path,
     context: PullRequestContext,
     engine: EngineIdentity,
+    policy_arguments: Sequence[str] = (),
 ) -> bool:
-    argv = [sys.executable]
-    policy_cwd = repo_root
-    if engine.root is None:
-        argv.extend(["-P", "-I"])
-    else:
-        policy_cwd = engine.root
-    argv.extend(["-m", "policy_check", "--repo", str(repo_root)])
+    policy_cwd = engine.root or repo_root
     extra = {"PYTHONDONTWRITEBYTECODE": "1"}
     started = time.monotonic()
     try:
         with tempfile.TemporaryDirectory(prefix="policy-preflight-context-") as temp:
+            argv = [sys.executable]
+            if engine.root is None:
+                argv.extend(["-P", "-I", "-m", "policy_check"])
+            elif engine.version is None:
+                argv.extend(["-m", "policy_check"])
+            else:
+                metadata = Path(temp) / "metadata"
+                _write_engine_metadata(metadata, engine.version)
+                argv.extend(["-c", SOURCE_ENGINE_BOOT, str(metadata)])
+            argv.extend(["--repo", str(repo_root), *policy_arguments])
             event_path = Path(temp) / "event.json"
             event_path.write_text(
                 json.dumps(
@@ -911,6 +1349,9 @@ def _run_policy(
         diagnostic = _bounded_command_diagnostic(result)
         if diagnostic:
             detail += f"; output={diagnostic}"
+    unevaluated = re.search(r"^> NOT evaluated: ([^.]+)\.", result.stdout, re.MULTILINE)
+    if unevaluated:
+        detail += f"; not evaluated: {unevaluated.group(1)}"
     _gate_result("policy", "PASS" if ok else "FAIL", started, detail)
     return ok
 
@@ -1013,6 +1454,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--skip-tests", action="store_true")
     parser.add_argument("--policy-only", action="store_true")
     parser.add_argument("--cache-dir")
+    runtime_manager.add_selection_arguments(parser)
     engine = parser.add_mutually_exclusive_group()
     engine.add_argument(
         "--engine-source",
@@ -1043,65 +1485,110 @@ def main(argv: Sequence[str] | None = None) -> int:
         else Path.home() / ".cache" / "paulsha-conventions" / "preflight"
     )
     try:
-        config = policy_config.load(repo_root)
+        project_config = (
+            Path(args.project_config).expanduser().resolve()
+            if args.project_config
+            else None
+        )
+        loaded = _load_config(repo_root, project_config)
+        request = _engine_request(args, repo_root, loaded, project_config)
+        config = loaded or {
+            "policy_profile": "flat",
+            "policy_version": request.version.version,
+        }
         context = _load_context(args, repo_root)
         _validate_git_context(repo_root, context)
         steps = _parse_steps(config, repo_root)
-        if (args.engine_source or args.installed_manifest) and not args.policy_only and not steps:
-            raise PreflightUsageError(
-                "skill-driven full preflight requires at least one preflight step; "
-                "use --policy-only for an explicit policy-only run"
-            )
-    except (policy_config.ConfigError, PreflightUsageError) as exc:
+        if not args.policy_only and not steps:
+            if not request.version.adopted:
+                raise PreflightUsageError(
+                    "the repository has no manifest, so no preflight steps are declared; "
+                    "use --policy-only for an explicit policy-only run, or declare "
+                    "preflight.steps in a --project-config file"
+                )
+            if args.engine_source or args.installed_manifest:
+                raise PreflightUsageError(
+                    "skill-driven full preflight requires at least one preflight step; "
+                    "use --policy-only for an explicit policy-only run"
+                )
+    except (policy_config.ConfigError, PreflightUsageError, BundleError) as exc:
         print(f"PREFLIGHT ERROR: {exc}", file=sys.stderr)
         return 2
+    except (OSError, UnicodeError) as exc:
+        print(
+            f"PREFLIGHT ERROR: engine selection I/O failure: {exc.__class__.__name__}",
+            file=sys.stderr,
+        )
+        return 2
+
+    engine_started = time.monotonic()
+    engine: EngineIdentity | None = None
+    failure = ""
+    # Resolved before anything is printed: an installed release replaces this process
+    # and reports for itself.
+    try:
+        if _uses_designated_engine(args, repo_root, config, request):
+            engine = _resolve_engine(
+                repo_root,
+                {**config, "policy_version": request.version.version},
+                offline=args.offline,
+                cache_dir=cache_dir,
+                engine_source=(
+                    Path(args.engine_source).expanduser()
+                    if args.engine_source
+                    else None
+                ),
+                installed_manifest=(
+                    Path(args.installed_manifest).expanduser()
+                    if args.installed_manifest
+                    else None
+                ),
+            )
+            if args.conventions_version is not None and not _version_matches(
+                engine.version, args.conventions_version
+            ):
+                raise PreflightGateError(
+                    f"the engine this repository refers to ({engine.display}) is version "
+                    f"{engine.version}, not the requested {args.conventions_version}"
+                )
+        else:
+            engine = _selected_engine(args, repo_root, request, cache_dir)
+    except PreflightUsageError as exc:
+        print(f"PREFLIGHT ERROR: {exc}", file=sys.stderr)
+        return 2
+    except (PreflightGateError, BundleError, OSError, UnicodeError) as exc:
+        engine = None
+        failure = (
+            f"engine I/O failure: {exc.__class__.__name__}"
+            if isinstance(exc, (OSError, UnicodeError))
+            else str(exc)
+        )
 
     print(
         "context:"
         f" base={context.base} head={context.head}"
         f" labels={len(context.labels)} visibility={context.visibility}"
     )
-    engine_started = time.monotonic()
-    try:
-        engine = _resolve_engine(
-            repo_root,
-            config,
-            offline=args.offline,
-            cache_dir=cache_dir,
-            engine_source=(
-                Path(args.engine_source).expanduser()
-                if args.engine_source
-                else None
-            ),
-            installed_manifest=(
-                Path(args.installed_manifest).expanduser()
-                if args.installed_manifest
-                else None
-            ),
-        )
-    except PreflightUsageError as exc:
-        print(f"PREFLIGHT ERROR: {exc}", file=sys.stderr)
-        return 2
-    except PreflightGateError as exc:
-        _gate_result("engine", "FAIL", engine_started, str(exc))
+    print(_selection_line(request, engine))
+    if engine is None:
+        _gate_result("engine", "FAIL", engine_started, failure)
         print("PREFLIGHT FAIL")
         return 1
-    except (OSError, UnicodeError) as exc:
-        _gate_result(
-            "engine",
-            "FAIL",
-            engine_started,
-            f"engine I/O failure: {exc.__class__.__name__}",
-        )
-        print("PREFLIGHT FAIL")
-        return 1
-
     _gate_result("engine", "PASS", engine_started, engine.display)
     if args.offline:
         print(
             "offline: resolver network disabled; repo-owned commands remain under repo authority"
         )
-    policy_passed = _run_policy(repo_root, context, engine)
+    with tempfile.TemporaryDirectory(prefix="policy-preflight-config-") as temp:
+        policy_arguments: list[str] = []
+        if request.version.override:
+            policy_arguments.extend(["--engine-version", request.version.version])
+        if not request.version.adopted:
+            if project_config is None:
+                project_config = Path(temp) / "builtin-project-policy.yml"
+                project_config.write_text(yaml.safe_dump(config), encoding="utf-8")
+            policy_arguments.extend(["--project-config", str(project_config)])
+        policy_passed = _run_policy(repo_root, context, engine, policy_arguments)
     steps_passed = _run_steps(
         repo_root,
         steps,
@@ -1109,10 +1596,18 @@ def main(argv: Sequence[str] | None = None) -> int:
         policy_only=args.policy_only,
     )
     if policy_passed and steps_passed:
-        print("PREFLIGHT PASS")
+        print(_pass_verdict(request.version))
         return 0
     print("PREFLIGHT FAIL")
     return 1
+
+
+def _pass_verdict(version: runtime_manager.VersionChoice) -> str:
+    """An overridden pass must not read like the gate the repository pins."""
+    if not version.override:
+        return "PREFLIGHT PASS"
+    owner = "repo" if version.adopted else "project config"
+    return f"PREFLIGHT PASS (override: {version.version}; {owner} pins {version.pin})"
 
 
 if __name__ == "__main__":

@@ -165,16 +165,76 @@ stable launcher 以自身實體位置決定 runtime root，不接受 ambient
 active stdlib manager 重做 installed wheel attestation，避免竄改的第三方 module
 在驗證前被 import。兩個 stable launcher 亦內嵌 activation 時的 active manifest
 SHA-256 anchor，先由 isolated host Python核對 manifest，再用其中的 runtime hash
-核對 manager，通過前不執行 current manager。selector 只從目標 repo 的
-`.project-policy.yml`（legacy alias 相容）
-讀 exact `policy_version`，要求 `releases/<version>/VERIFIED`、artifact checksum、
+核對 manager，通過前不執行 current manager。selector 以下列優先序決定版本：
+命令列 `--conventions-version`、目標 repo 的 `.project-policy.yml`（legacy alias
+相容）`policy_version`，兩者皆無則報錯並列出已安裝版本。選定後要求 `releases/<version>/VERIFIED`、artifact checksum、
 manifest、venv interpreter/`pyvenv.cfg` activation hash、<!-- doc-drift-ignore --> 每個 installed wheel 的
 distribution version/RECORD payload 全部相符。
 `current` 僅供 agent skill discoverability，
 不是 engine version fallback。目標版本未安裝時應安裝該精確 release，不應切換
 到最新版或較舊版。bootstrap launcher 本身由 active release 提供，但它只負責
 載入共用 verifier 與 selector；真正執行的 engine/skill/manifest identity 仍由
-目標 repo 的 exact version 決定。
+上述 exact version 決定。安裝較舊的 bundle 會連帶啟用它，而 1.0.20 之前的
+launcher 不認得本節的選項；此時以 `policy-runtime-bundle activate --version`
+切回最新已安裝版本即可，不影響各 repo 依 pin 選到的版本。
+
+### 選擇輸出
+
+每次執行在各 gate 之前印一行 `selection:`，含來源、精確版本、artifact 種類
+（`installed-bundle`／`source-checkout`／`cache@<sha>`／`pip`）與來源、版本各自的
+選擇依據。版本號相同但來源不同的 artifact 以此行的來源 URL 與 commit 區分。
+
+### 外部指定版本
+
+`--conventions-version X.Y.Z` 只作用於該次執行，不寫入目標 repo、`state.json`、<!-- doc-drift-ignore -->
+`current` 或 skill link。與 manifest pin 不同時，selection 行同時列出兩者，通過時
+末行為 `PREFLIGHT PASS (override: X; repo pins Y)`；規則仍以 repo 自己的 pin 比對
+repo 內容。刻意不提供環境變數：殘留的 export 會靜默蓋過每個 repo 的 pin。1.0.20
+之前的引擎無法這樣執行，selector 會直接說明；作為 repo 自己的 pin 時照常可用。
+
+### 來源識別
+
+| 目標 repo 的狀態 | 結果 |
+|---|---|
+| 沒有任何來源宣告 | 使用 launcher 所屬 distribution，並註明此依據 |
+| 宣告單一來源 | 使用該來源 |
+| 宣告兩個以上不同來源 | 報錯，逐一列出證據位置 |
+| `--conventions-source` 與宣告矛盾 | 報錯 |
+
+宣告只讀三處：manifest 的 `conventions_engine.repo`、`.github/workflows/` 內引用
+`<owner>/<repo>/.github/workflows/reusable-policy-check.yml` 的 `uses:`，以及
+`.gitlab-ci.yml` 的 `include: project:`（專案名以 `-conventions` 結尾，支援多層 <!-- doc-drift-ignore -->
+group）。宣告只含 repository path、不含 host；實際使用的 host 見 selection 行。
+
+來源是另一個 distribution 時，在本 runtime root 的同層目錄、`XDG_DATA_HOME` 與
+`~/.local/share` 尋找 manifest 身分相符的 runtime，並執行**它自己的** launcher，
+由它以自己的 anchor 驗證自己；本 manager 的信任範圍不因此擴大。找不到時列出前置
+條件，找到多個時列出路徑並停止。
+
+### 版本未安裝時
+
+預設為 hard failure，不碰網路，訊息附上安裝該 bundle 的指令。加上 `--fetch-engine`
+才允許改用 source checkout：
+
+1. 以 `git ls-remote` 將 `vX.Y.Z` 解析為完整 commit SHA；
+2. 將該 SHA 取入 `~/.cache/paulsha-conventions/preflight/@<host>/<repo>/<sha>`，驗證
+   HEAD、tree、clean status，並要求 checkout 的 `VERSION` 等於 X.Y.Z；
+3. 記錄版本與 SHA 的對應。日後 tag 指向不同 commit 時拒絕執行。
+
+已安裝的 release 一律優先於 cache；已安裝但驗證失敗時直接 FAIL，不改用 cache。
+cache 不寫入 runtime root，也不改變 active release。`--fetch-engine --offline`
+只用既有 cache，不執行任何可連網命令，缺漏時 FAIL 並指出來源與版本。
+
+可取用的來源只有：launcher 所屬 distribution、已安裝的 distribution，以及使用者以
+`--conventions-source` 明確指定者。目標 repo 的宣告本身不會觸發下載與執行。
+
+### 未導入 conventions 的 repo
+
+目標 repo 沒有 manifest 時須指定版本；設定來自內建最小設定（`flat` profile）或
+`--project-config` 指定的外部檔案（schema 同 `.project-policy.yml`；其
+`policy_version` 視同 pin）。不會在目標 repo 寫入任何檔案。只檢查導入產物的
+R-08、R-13、R-14 回報 not evaluated，其餘規則照常判定。未宣告 step 時須加
+`--policy-only`。目標 repo 已有 manifest 時，`--project-config` 為錯誤。
 
 ## Rollback and uninstall
 

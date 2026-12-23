@@ -66,8 +66,12 @@ filesystem replace 的自動收斂列為 #52 的 bounded availability residual�
   agent discovery，且不得改寫 runtime state/current
 
 ### Requirement: selector 必須依 target exact version，禁止 fallback
-Stable launcher SHALL 讀 target project manifest 的 exact `policy_version`，只使用
-相同版本的 VERIFIED installed release。`current` MUST NOT 作為缺版 fallback。
+Stable launcher SHALL 使用 `--conventions-version` 指定的精確版本，未指定時使用 target
+project manifest 的 exact `policy_version`，且只使用相同版本的 VERIFIED installed
+release。`current` MUST NOT 作為缺版 fallback。要求的版本未安裝時 MUST FAIL、列出
+已安裝版本與安裝方式；只有明確傳入 `--fetch-engine` 時才 MAY 改由 active release
+依 preflight 的 cache 契約取得該版本的 source engine。已安裝但驗證失敗的 release
+MUST FAIL，不得改用 cache。
 
 #### Scenario: 兩版本並存
 - **WHEN** target A 要求版本 X、target B 要求版本 Y，且兩者均已安裝
@@ -75,14 +79,42 @@ Stable launcher SHALL 讀 target project manifest 的 exact `policy_version`，�
 
 #### Scenario: 要求版本未安裝
 - **WHEN** target 要求版本 X，但只有 Y/current 已安裝
-- **THEN** launcher 明確 FAIL，不降級、不升級、不 clone/fetch
+- **THEN** launcher 明確 FAIL，不降級、不升級、未給 `--fetch-engine` 時不 clone/fetch
+
+#### Scenario: 較舊的 release 作為 pin
+- **WHEN** target pin 的已安裝版本早於 1.0.20，且呼叫帶有等於 pin 的選擇選項
+- **THEN** launcher 印出 selection 行，並以該 release 認得的參數執行它
+
+### Requirement: 其他 distribution 必須由自己的 launcher 執行
+Target 的來源不是本 launcher 所屬 distribution 時，selector MUST NOT 以本身的 release
+代替。它 SHALL 在 runtime root 同層、`XDG_DATA_HOME` 與 `~/.local/share` 尋找
+`distribution.engine_repo` 與 `repository` 皆等於該來源的 runtime，並執行該 runtime
+自己的 launcher，由其以自己的 anchor 驗證；本 manager 的 expected repository MUST NOT
+因此放寬。找不到時 MUST 說明前置條件，找到多個不同 root 時 MUST 報錯並列出。交棒
+MUST NOT 形成迴圈，且 MUST NOT 把選擇選項傳給早於 1.0.20 的 launcher。
+
+Vendored manager 的 expected repository MUST 為 build-time 常數，不受 host Python 內
+另外安裝的 `policy-check` 影響。
+
+#### Scenario: 兩個 distribution 有相同版本號
+- **WHEN** 兩個 distribution 皆已安裝版本 X，而 target 宣告其中之一
+- **THEN** 執行所宣告 distribution 的 X，selection 行列出其來源 URL 與 commit
+
+#### Scenario: 多個 runtime 宣稱同一來源
+- **WHEN** 兩個不同 root 的 runtime 都符合 target 的來源
+- **THEN** selector 報錯並列出兩個 root，不擇一
+
+#### Scenario: host Python 安裝了另一 distribution 的 policy-check
+- **WHEN** 執行 launcher 的 Python 可 import 另一 distribution 的 `policy_check`
+- **THEN** 本 distribution 的 release 仍以自己的身分驗證並執行
 
 ### Requirement: deployed runtime 不依賴 source checkout 或 network
 Installed-bundle mode MUST 以 manifest、checksums、wheel metadata與 imported
 distribution attestation identity；attestation MUST 驗證所有 bundled wheel 的
 installed version 與 RECORD payload。Bootstrap/source/deployed launcher MUST 使用
 isolated import，不得採用 ambient `PYTHONPATH`/`PYTHONHOME`。MUST NOT 要求 `.git`、
-source checkout，亦 MUST NOT 讀/執行 GitHub Actions workflow或執行 network resolver。
+source checkout，亦 MUST NOT 執行 GitHub Actions workflow（SHALL 只讀取其中的引擎來源
+引用），未明確傳入 `--fetch-engine` 時 MUST NOT 執行 network resolver。
 
 #### Scenario: installed dependency 或 startup path 被竄改
 - **WHEN** venv interpreter/`pyvenv.cfg` 或 bundled dependency payload 被修改，

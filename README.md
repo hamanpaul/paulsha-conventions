@@ -362,11 +362,12 @@ Then run it from the target repository:
 ```
 
 The skill supplies its adjacent `paulsha-conventions` checkout as the verified
-source engine. It does not inspect or execute a GitHub Actions workflow, and it
-does not clone/fetch an engine. The target repo's `policy_version` must match
-the deployed conventions checkout. A full skill-driven run requires explicit
-`.project-policy.yml.preflight.steps`; use `--policy-only` only when that reduced
-scope is intentional.
+source engine. It never executes a GitHub Actions workflow (it only reads the
+engine reference in it) and never clones or fetches an engine unless you pass
+`--fetch-engine`. The target repo's `policy_version` must match the deployed
+conventions checkout; a mismatch fails instead of using another engine. A full
+skill-driven run requires explicit `.project-policy.yml.preflight.steps`; use
+`--policy-only` only when that reduced scope is intentional.
 
 ```bash
 policy-preflight \
@@ -378,6 +379,46 @@ policy-preflight \
   --repo-visibility public
 ```
 
+**Choosing the engine.** The skill, the deployed launcher, and `policy-preflight`
+take the same options (engines from 1.0.20 on). Without them the target
+repository decides, as before.
+
+| Option | Effect |
+|---|---|
+| `--conventions-version X.Y.Z` | Exact engine version for this run only. Order: this option, then the manifest's `policy_version`, then an error; the active release is never a default. |
+| `--conventions-source SOURCE` | Distribution to use: installed distribution name, `owner/repo`, or https URL. It may not contradict what the repository declares. |
+| `--fetch-engine` | If the version is not installed, allow a verified source checkout of its release tag. With `--offline`, use only an earlier such checkout. |
+| `--project-config PATH` | Manifest for a repository that has none. An error if it has one. |
+
+- An explicit version that differs from the pin changes nothing on disk and ends
+  with `PREFLIGHT PASS (override: X; repo pins Y)`, so it cannot be mistaken for
+  the pinned gate.
+- The source is detected from `conventions_engine.repo`, a workflow that uses
+  `.github/workflows/reusable-policy-check.yml`, or a GitLab
+  `include: project: <group>/<name>-conventions`. Another installed distribution
+  is run through its own launcher; conflicting or uninstalled sources are errors.
+  A declaration in the target repository never causes a download by itself.
+- Every run prints one `selection:` line with the source, exact version, artifact
+  (installed bundle, source checkout, cache, or pip), and why each was chosen.
+
+A repository that has not adopted conventions can be checked without adding any
+file to it:
+
+```bash
+# built-in minimal config (flat profile), policy rules only
+policy-preflight --repo . --conventions-version X.Y.Z --policy-only \
+  --pr-title "fix: something" --pr-body-file /path/to/pr-body.md
+
+# rules and preflight.steps from a manifest kept elsewhere
+policy-preflight --repo . --conventions-version X.Y.Z \
+  --project-config /path/to/manifest.yml \
+  --pr-title "fix: something" --pr-body-file /path/to/pr-body.md
+```
+
+There R-08, R-13, and R-14 report "not evaluated"; all other rules apply as usual.
+See [exact selection](docs/runtime-bundle-runbook.md#exact-selection) for the
+details.
+
 When GitHub metadata is available, online mode can load it directly:
 
 ```bash
@@ -385,7 +426,8 @@ policy-preflight --repo . --pr 46
 ```
 
 Offline mode disables network-capable **engine resolver** operations and accepts
-only a matching installed distribution or a verified exact-SHA cache artifact.
+only a matching installed distribution or a verified exact-SHA cache artifact;
+otherwise it fails and names the missing source and version.
 PR metadata must be supplied manually. Repository-owned commands still execute
 under the repository's authority and may have their own network behavior:
 
@@ -454,12 +496,13 @@ policy-runtime-bundle extract \
 /safe/staging/paulsha-conventions-vX.Y.Z/install.sh
 ```
 
-The stable deployed skill launcher reads the target repository's exact
-`policy_version`, verifies the matching installed release, and invokes that
-release's isolated venv with Python isolated mode. A missing version is a hard
-failure; it never
-falls back to `current`, a workflow checkout, another installed version, or the
-network. Because dependency wheels can be ABI/platform specific, installation
+The stable deployed skill launcher uses the exact version you pass with
+`--conventions-version`, or else the target repository's `policy_version`. It
+verifies the matching installed release and invokes that release's isolated venv
+with Python isolated mode. A missing version is a hard failure that names the
+install command; it never falls back to `current`, a workflow checkout, another
+installed version, or, without an explicit `--fetch-engine`, the network. Because
+dependency wheels can be ABI/platform specific, installation
 also requires the exact Python major/minor, implementation, ABI, and platform
 recorded by the builder. Upgrade activation happens only after offline install
 and full preflight smoke. The install host must also provide `venv/ensurepip`
@@ -550,7 +593,8 @@ usage: policy-check [-h] [--repo REPO] [--pr-title PR_TITLE]
                     [--pr-body PR_BODY] [--pr-labels PR_LABELS]
                     [--pr-base-ref PR_BASE_REF] [--pr-head-ref PR_HEAD_REF]
                     [--repo-visibility {public,private,internal,unknown}]
-                    [--only ONLY]
+                    [--only ONLY] [--project-config PATH]
+                    [--engine-version X.Y.Z]
 
 options:
   -h, --help            show this help message and exit
@@ -563,6 +607,12 @@ options:
   --pr-head-ref PR_HEAD_REF
   --repo-visibility {public,private,internal,unknown}
   --only ONLY           Comma-separated rule IDs (e.g. R-01,R-09)
+  --project-config PATH
+                        Manifest for a repository that has none of its own
+  --engine-version X.Y.Z
+                        Engine version selected outside the repository;
+                        replaces the policy_version comparison and fails
+                        unless the running engine is exactly this version
 <!-- END: cli-help marker="policy-check-help" -->
 
 <!-- BEGIN: cli-help marker="policy-preflight-help" -->
@@ -571,6 +621,9 @@ usage: policy-preflight [-h] [--repo REPO] [--pr PR | --offline]
                         [--pr-labels PR_LABELS] [--base BASE] [--head HEAD]
                         [--repo-visibility {public,private,internal,unknown}]
                         [--skip-tests] [--policy-only] [--cache-dir CACHE_DIR]
+                        [--conventions-version X.Y.Z]
+                        [--conventions-source SOURCE] [--fetch-engine]
+                        [--project-config PATH]
                         [--engine-source ENGINE_SOURCE | --installed-manifest INSTALLED_MANIFEST]
 
 options:
@@ -588,6 +641,18 @@ options:
   --skip-tests
   --policy-only
   --cache-dir CACHE_DIR
+  --conventions-version X.Y.Z
+                        Use this exact engine version for this run only; wins
+                        over the repository's policy_version
+  --conventions-source SOURCE
+                        Conventions distribution to use: installed
+                        distribution name, owner/repo, or https URL of the
+                        engine repository
+  --fetch-engine        Allow a verified source checkout of the exact release
+                        tag when that version is not installed
+  --project-config PATH
+                        Manifest (same schema as .project-policy.yml) for a
+                        repository that has none
   --engine-source ENGINE_SOURCE
                         Canonical paulsha-conventions checkout supplied by the
                         owning skill
@@ -617,9 +682,10 @@ The engine's distribution identity (canonical org, engine repo, remote base, dis
 name, provider) lives in `policy_check/data/distribution.yml`, fixed at **install time**
 and **read-only at runtime**. It belongs to "this installed copy of the engine", not to
 "the repo being checked" — a checked repo's `.project-policy.yml`
-`conventions_engine.repo` may only declare a value that matches it, never redirect it;
-any mismatch always raises `PreflightGateError`. Missing or invalid identity fails
-closed — it never falls back to a default.
+`conventions_engine.repo` can never change it. If a repo declares another distribution,
+`policy-preflight` hands the run to that distribution's own installed runtime or fails;
+it never runs the declared source's code on the repo's word alone. Missing or invalid
+identity fails closed — it never falls back to a default.
 
 ### Versioning
 
@@ -965,8 +1031,9 @@ scripts/install-preflight-skill.sh --replace
 ```
 
 Skill 直接把相鄰的 `paulsha-conventions` checkout 當作經驗證 source engine，
-不讀取或執行 GitHub Actions workflow，也不 clone/fetch engine。目標 repo 的
-`policy_version` 必須與已部署的 conventions checkout 一致。Skill-driven 完整
+不執行 GitHub Actions workflow（只讀取其中的引擎引用），未加 `--fetch-engine`
+時也不 clone/fetch engine。目標 repo 的 `policy_version` 必須與已部署的
+conventions checkout 一致，不一致即失敗，不改用其他引擎。Skill-driven 完整
 執行要求明確宣告 `.project-policy.yml.preflight.steps`；只有刻意縮成 policy-only
 時才使用 `--policy-only`。
 
@@ -980,6 +1047,41 @@ policy-preflight \
   --repo-visibility public
 ```
 
+**選擇引擎。** Skill、部署後的 launcher 與 `policy-preflight` 接受相同選項
+（引擎 1.0.20 起）。不加選項時一如既往由目標 repo 決定。
+
+| 選項 | 作用 |
+|---|---|
+| `--conventions-version X.Y.Z` | 只對該次執行指定精確引擎版本。順序：本選項、manifest 的 `policy_version`、報錯；active release 不會被當成預設。 |
+| `--conventions-source SOURCE` | 指定 distribution：已安裝的 distribution 名稱、`owner/repo` 或 https URL。不得與 repo 的宣告矛盾。 |
+| `--fetch-engine` | 該版本未安裝時，允許使用其 release tag 的驗證後 source checkout。搭配 `--offline` 時只用先前取得的 checkout。 |
+| `--project-config PATH` | 給沒有 manifest 的 repo 使用的外部 manifest。repo 已有 manifest 時為錯誤。 |
+
+- 指定版本與 pin 不同時不改動任何檔案，通過時末行為
+  `PREFLIGHT PASS (override: X; repo pins Y)`，不會與 pin 版本的 gate 混淆。
+- 來源由 `conventions_engine.repo`、workflow 對
+  `.github/workflows/reusable-policy-check.yml` 的引用，或 GitLab `include: project: <group>/<name>-conventions` 識別。來源是另一個已安裝的
+  distribution 時，交由它自己的 launcher 執行；宣告互相衝突或未安裝時報錯。目標
+  repo 的宣告本身不會觸發下載。
+- 每次執行印一行 `selection:`，列出來源、精確版本、artifact（installed bundle、
+  source checkout、cache 或 pip）與各自的選擇依據。
+
+尚未導入 conventions 的 repo 也能檢查，不需在其中加入任何檔案：
+
+```bash
+# 內建最小設定（flat profile），只跑 policy 規則
+policy-preflight --repo . --conventions-version X.Y.Z --policy-only \
+  --pr-title "fix: something" --pr-body-file /path/to/pr-body.md
+
+# 規則設定與 preflight.steps 來自 repo 外部的 manifest
+policy-preflight --repo . --conventions-version X.Y.Z \
+  --project-config /path/to/manifest.yml \
+  --pr-title "fix: something" --pr-body-file /path/to/pr-body.md
+```
+
+此時 R-08、R-13、R-14 回報 not evaluated，其餘規則照常判定。細節見
+[exact selection](docs/runtime-bundle-runbook.md#exact-selection)。
+
 可連 GitHub 時，可直接讀取 PR metadata：
 
 ```bash
@@ -987,8 +1089,8 @@ policy-preflight --repo . --pr 46
 ```
 
 離線模式只禁止 preflight 的 **engine resolver** 執行可連網操作，並只接受
-版本相符的 installed distribution 或通過驗證的 exact-SHA cache；PR metadata
-必須由手動參數／檔案提供。Repo-owned commands 仍受該 repo 自身 authority
+版本相符的 installed distribution 或通過驗證的 exact-SHA cache，缺漏時失敗並指出
+來源與版本；PR metadata 必須由手動參數／檔案提供。Repo-owned commands 仍受該 repo 自身 authority
 管轄，可能另有自己的網路行為：
 
 ```bash
@@ -1049,9 +1151,10 @@ policy-runtime-bundle extract \
 /safe/staging/paulsha-conventions-vX.Y.Z/install.sh
 ```
 
-部署後的 stable launcher 會讀目標 repo 的 exact `policy_version`，驗證相同
-版本的 installed release，再用該 venv 的 Python isolated mode 執行。缺版直接失敗，
-不會 fallback 到 `current`、workflow、其他版本或網路。升級須在離線安裝與
+部署後的 stable launcher 使用 `--conventions-version` 指定的精確版本，未指定時讀目標
+repo 的 `policy_version`，驗證相同版本的 installed release，再用該 venv 的 Python
+isolated mode 執行。缺版直接失敗並列出安裝指令，不會 fallback 到 `current`、workflow、
+其他版本，未明確加 `--fetch-engine` 時也不碰網路。升級須在離線安裝與
 完整 preflight smoke 都通過後才 activation。相依 wheel 可能綁 ABI/platform，
 因此安裝主機必須符合 manifest 記錄的 Python major/minor、implementation、ABI
 與 platform，並具備 `venv/ensurepip`（Debian/Ubuntu 通常是 `python3-venv`）；
@@ -1178,8 +1281,9 @@ gh repo create hamanpaul/<new-project> --template hamanpaul/new-project-template
 引擎的發行身分（canonical org、engine repo、remote base、distribution name、provider）
 記於 `policy_check/data/distribution.yml`，於**安裝期**決定、**執行期唯讀**。
 它屬於「被安裝的這份引擎」，不屬於「被檢查的 repo」——`.project-policy.yml` 的
-`conventions_engine.repo` 只能宣告與其一致，不能改指向；不一致一律
-`PreflightGateError`。缺漏或不合法時 fail-closed，不回退預設值。
+`conventions_engine.repo` 無法改變它。repo 宣告另一個 distribution 時，
+`policy-preflight` 交由該 distribution 自己已安裝的 runtime 執行，否則失敗；不會僅憑
+repo 的宣告執行該來源的程式碼。缺漏或不合法時 fail-closed，不回退預設值。
 
 ### 版本
 `VERSION` 檔（repo root）為專案版號 single source of truth。

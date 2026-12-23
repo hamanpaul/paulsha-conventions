@@ -54,8 +54,9 @@ def render(
     if unevaluated:
         rule_ids = ", ".join(sorted(r.rule_id for r in unevaluated))
         lines.append(
-            f"> NOT evaluated: {rule_ids}. Required context was absent, so this result does "
-            "not predict the CI verdict; run `policy-preflight` to evaluate PR rules locally.\n"
+            f"> NOT evaluated: {rule_ids}. Required context was absent (see each rule), so this "
+            "result does not predict the CI verdict; run `policy-preflight` to evaluate PR rules "
+            "locally.\n"
         )
 
     if family_map is None:

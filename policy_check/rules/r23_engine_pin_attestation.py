@@ -47,6 +47,17 @@ class R23EnginePinAttestation:
         mode = (engine_cfg.get("mode") if isinstance(engine_cfg, dict) else None) or "workflow"
         if mode == "pip":
             declared = ctx.policy_version
+            if ctx.selected_engine and _canon_version(
+                ctx.selected_engine
+            ) != _canon_version(declared):
+                # 執行中的引擎是 repo 外部指定的，不是 repo 自己 pin 的安裝，無從證明後者。
+                return RuleResult(
+                    rule_id=self.rule_id, status=Status.SKIP,
+                    message=(
+                        f"engine {ctx.selected_engine} was selected externally; the "
+                        f"repository's own policy-check {declared} install — not evaluated."
+                    ),
+                )
             try:
                 installed = _installed_version()
             except importlib.metadata.PackageNotFoundError:

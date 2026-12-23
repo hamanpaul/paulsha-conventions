@@ -48,11 +48,15 @@ R-23 MUST 在 PR 帶 `policy-exempt:engine-pin` label 時回報 SKIP。
 - **THEN** R-23 回報 SKIP
 
 ### Requirement: conventions_engine 設定 schema 驗證
-R-08 MUST 在 `.paul-project.yml` 出現 `conventions_engine` 時驗證其為 mapping，且 `conventions_engine.repo`（若存在）MUST 為字串；型別不符時 MUST 回報 FAIL。
+R-08 MUST 在 `.paul-project.yml` 出現 `conventions_engine` 時驗證其為 mapping，且 `conventions_engine.repo`（若存在）MUST 為字串；型別不符時 MUST 回報 FAIL。`repo` MUST 為 `owner/repo`；GitLab 多層 group 路徑 SHALL 只在 `mode: pip` 下接受，因為 workflow mode 的 R-23 會以此值比對 GitHub `uses:`，多一段路徑會讓 pin 靜默變成不適用。
 
 #### Scenario: repo 非字串
 - **WHEN** `conventions_engine.repo` 被設為非字串（如映射或陣列）
 - **THEN** R-08 回報 FAIL
+
+#### Scenario: 多層 group
+- **WHEN** `conventions_engine.repo` 為 `group/subgroup/name-conventions`
+- **THEN** `mode: pip` 時 R-08 接受，否則 R-08 回報 FAIL
 
 #### Scenario: 合法 repo 字串
 - **WHEN** `conventions_engine.repo` 為字串

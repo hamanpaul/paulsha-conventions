@@ -34,8 +34,13 @@ class R12BranchSource:
         if not ctx.pr_base_ref or not ctx.pr_head_ref:
             return not_evaluated(self.rule_id, "PR context (base/head ref)")
 
+        config_name = (
+            policy_config.config_path(ctx.repo_root).name
+            if ctx.adopted
+            else "external project config"
+        )
         source = (
-            f"{policy_config.config_path(ctx.repo_root).name}:branch_source.allowed_prefixes"
+            f"{config_name}:branch_source.allowed_prefixes"
             if "branch_source" in ctx.config
             else "built-in default (branch_source omitted)"
         )

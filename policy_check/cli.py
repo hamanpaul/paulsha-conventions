@@ -17,9 +17,17 @@ def _first_known(*values):
     return next((value for value in values if value is not None), None)
 
 
-def build_context(args: argparse.Namespace) -> RuleContext:
+def build_context(
+    args: argparse.Namespace,
+    *,
+    project_config: Path | None = None,
+    selected_engine: str | None = None,
+) -> RuleContext:
     repo_root = Path(args.repo).resolve()
-    conf = cfg.load(repo_root)
+    if project_config is None:
+        conf = cfg.load(repo_root)
+    else:
+        conf = cfg.load_external(repo_root, project_config)
     pr_meta = prc.load_pr_meta()
     base_ref = _first_known(pr_meta.get("pr_base_ref"), args.pr_base_ref)
     base_sha = pr_meta.get("pr_base_sha")
@@ -61,6 +69,8 @@ def build_context(args: argparse.Namespace) -> RuleContext:
             else ("command line" if cli_context else "none")
         ) or "provider metadata",
         labels_source=labels_source,
+        adopted=project_config is None,
+        selected_engine=selected_engine,
     )
 
 
@@ -69,11 +79,19 @@ def context_lines(ctx: RuleContext) -> list[str]:
     revision = f"Revision: {prc.tested_revision(ctx.repo_root)}"
     if ctx.pr_head_sha:
         revision += f" (PR head {ctx.pr_head_sha})"
-    return [
+    lines = [
         revision,
         f"PR context: {ctx.context_source}",
         f"PR labels: {len(ctx.pr_labels)} from {ctx.labels_source}",
     ]
+    if ctx.selected_engine:
+        lines.append(
+            f"Engine selected externally: {ctx.selected_engine} "
+            f"(repository declares policy_version {ctx.policy_version})"
+        )
+    if not ctx.adopted:
+        lines.append("Project config: external (repository has not adopted conventions)")
+    return lines
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -90,11 +108,30 @@ def main(argv: list[str] | None = None) -> int:
         default=None,
     )
     p.add_argument("--only", default=None, help="Comma-separated rule IDs (e.g. R-01,R-09)")
+    p.add_argument(
+        "--project-config",
+        default=None,
+        metavar="PATH",
+        help="Manifest for a repository that has none of its own",
+    )
+    p.add_argument(
+        "--engine-version",
+        default=None,
+        metavar="X.Y.Z",
+        help="Engine version selected outside the repository; replaces the policy_version "
+        "comparison and fails unless the running engine is exactly this version",
+    )
     args = p.parse_args(argv)
 
     try:
-        ctx = build_context(args)
-        gate = engine_gate.check(ctx.policy_version, ctx.pr_labels)
+        ctx = build_context(
+            args,
+            project_config=Path(args.project_config) if args.project_config else None,
+            selected_engine=args.engine_version,
+        )
+        gate = engine_gate.check(
+            ctx.policy_version, ctx.pr_labels, selected_version=args.engine_version
+        )
     except cfg.ConfigError as exc:
         print(f"policy-check: configuration error: {exc}", file=sys.stderr)
         return 2

@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+import os
 from pathlib import Path
 import warnings
 
@@ -21,6 +22,10 @@ DEFAULT_DOC_PATHS = ["README.md", "docs/**"]
 
 class ConfigError(Exception):
     pass
+
+
+class MissingManifestError(ConfigError):
+    """The repository has no manifest at all: it has not adopted conventions."""
 
 
 class ConfigWarning(UserWarning):
@@ -74,9 +79,10 @@ def _read_mapping(path: Path) -> dict:
 
 def resolve(repo_root: Path) -> ConfigResolution:
     paths = [repo_root / name for name in CONFIG_NAMES]
-    present = [path for path in paths if path.exists()]
+    # A dangling symlink is a broken manifest, not a repository without one.
+    present = [path for path in paths if os.path.lexists(path)]
     if not present:
-        raise ConfigError(f"Missing {CONFIG_NAMES_DISPLAY} at repository root.")
+        raise MissingManifestError(f"Missing {CONFIG_NAMES_DISPLAY} at repository root.")
 
     parsed = [(path, _read_mapping(path)) for path in present]
     if len(parsed) == 2 and parsed[0][1] != parsed[1][1]:
@@ -86,6 +92,26 @@ def resolve(repo_root: Path) -> ConfigResolution:
         )
 
     path, data = parsed[0]
+    return ConfigResolution(
+        path=path,
+        data=_with_defaults(path, data),
+        legacy_only=path.name == ".paul-project.yml",
+        dual_identical=len(parsed) == 2,
+    )
+
+
+def load_external(repo_root: Path, path: Path) -> dict:
+    """Read a manifest kept outside a repository that has none of its own."""
+    for name in CONFIG_NAMES:
+        if os.path.lexists(repo_root / name):
+            raise ConfigError(
+                "an external project config is only for a repository without a "
+                f"manifest; this one has {name}"
+            )
+    return _with_defaults(path, _read_mapping(path))
+
+
+def _with_defaults(path: Path, data: dict) -> dict:
     missing = REQUIRED_KEYS - data.keys()
     if missing:
         raise ConfigError(f"{path.name} missing required keys: {sorted(missing)}")
@@ -103,12 +129,7 @@ def resolve(repo_root: Path) -> ConfigResolution:
         data["agent_files"] = agent_files
     elif isinstance(agent_files, dict):
         agent_files.setdefault("mode", "copy")
-    return ConfigResolution(
-        path=path,
-        data=data,
-        legacy_only=path.name == ".paul-project.yml",
-        dual_identical=len(parsed) == 2,
-    )
+    return data
 
 
 def load(repo_root: Path, *, warn: bool = True) -> dict:

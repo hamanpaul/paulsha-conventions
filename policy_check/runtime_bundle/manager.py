@@ -7,6 +7,7 @@ import importlib.util
 import json
 import os
 import re
+import shlex
 import shutil
 import subprocess
 import sys
@@ -14,14 +15,26 @@ import sysconfig
 import tempfile
 import uuid
 import venv
+from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Sequence
+from typing import Any, NoReturn, Sequence
+from urllib.parse import urlsplit
 
 
 _ACTIVATION_STEPS = ("state", "current", "preflight", "lifecycle", "skill")
 _ACTIVATION_JOURNAL = "activation.journal"
 _ACTIVATION_ANCHOR = "activation.journal.anchor"
 _ACTIVATION_SCHEMA_VERSION = 1
+
+# First release whose launcher and engine understand an externally selected
+# version, source or project config. Older ones reject the options outright.
+EXTERNAL_SELECTION_SINCE = "1.0.20"
+_MANIFEST_NAMES = (".project-policy.yml", ".paul-project.yml")
+# Set only while handing a run to another distribution's launcher, so that two
+# launchers that disagree about their own identity stop instead of ping-ponging.
+_DELEGATED_ENV = "PSC_PREFLIGHT_DELEGATED"
+# owner/repo, or a GitLab project path with any number of nested groups.
+_REPO_PATH = r"[A-Za-z0-9_][A-Za-z0-9_.-]*(?:/[A-Za-z0-9_][A-Za-z0-9_.-]*)+"
 
 
 # The source package and the vendored bootstrap use one stdlib-only verifier.
@@ -90,19 +103,19 @@ _VENDORED_EXPECTED_REPOSITORY: str | None = None
 def _expected_repository() -> str:
     """The repository this manager requires every bundle manifest to match.
 
-    Prefers the currently installed engine's distribution identity when
-    `policy_check.identity` is importable (the source package, and any
-    release venv once its own copy of policy-check is on sys.path). When it
-    is not — the normal case for the vendored, `-I`/`-P`-executed
-    runtime_manager.py — this falls back to the build-time constant baked in
-    by `builder.py`. It deliberately never reads the expected value out of
-    the bundle's own manifest.json: that would compare the manifest's
-    declared `repository` field against itself and accept anything.
+    The vendored copy uses the build-time constant baked in by `builder.py`.
+    It must win over an importable `policy_check.identity`: the host Python
+    that runs the vendored manager may have a *different* distribution's
+    policy-check installed, and trusting that identity would make this
+    distribution reject its own releases. The source module has no constant
+    and uses the installed identity. It deliberately never reads the expected
+    value out of the bundle's own manifest.json: that would compare the
+    manifest's declared `repository` field against itself and accept anything.
     """
-    if _identity is not None:
-        return _identity().engine_repo
     if _VENDORED_EXPECTED_REPOSITORY:
         return _VENDORED_EXPECTED_REPOSITORY
+    if _identity is not None:
+        return _identity().engine_repo
     raise RuntimeBundleError(
         "distribution identity is unavailable: policy_check.identity could "
         "not be imported and this runtime manager was not vendored with a "
@@ -1311,21 +1324,36 @@ def _extract_policy_version(path: Path) -> str:
     return values[0]
 
 
-def select_release(root: Path, repo: Path) -> tuple[Path, dict[str, Any]]:
-    canonical = repo.resolve() / ".project-policy.yml"
-    legacy = repo.resolve() / ".paul-project.yml"
-    if canonical.is_file():
+def manifest_pin(repo: Path) -> tuple[str, str] | None:
+    """The (policy_version, manifest name) a repository pins, None if it has none.
+
+    A manifest that exists but cannot be read is an error, never "not adopted".
+    """
+    canonical, legacy = (repo.resolve() / name for name in _MANIFEST_NAMES)
+    if os.path.lexists(canonical):
         version = _extract_policy_version(canonical)
-        if legacy.is_file() and _extract_policy_version(legacy) != version:
+        if os.path.lexists(legacy) and _extract_policy_version(legacy) != version:
             raise RuntimeBundleError("policy manifest aliases disagree on policy_version")
-    elif legacy.is_file():
+        return version, canonical.name
+    if os.path.lexists(legacy):
         version = _extract_policy_version(legacy)
         print(
             "WARNING: .paul-project.yml is deprecated; migrate to .project-policy.yml",
             file=sys.stderr,
         )
-    else:
-        raise RuntimeBundleError("target repository has no project policy manifest")
+        return version, legacy.name
+    return None
+
+
+def select_release(
+    root: Path, repo: Path, version: str | None = None
+) -> tuple[Path, dict[str, Any]]:
+    """The attested release of `version`, by default the one `repo` pins."""
+    if version is None:
+        pin = manifest_pin(repo)
+        if pin is None:
+            raise RuntimeBundleError("target repository has no project policy manifest")
+        version = pin[0]
     release = _verified_release(root, version)
     python = _venv_python(release / "venv")
     installed = _run(
@@ -1347,6 +1375,631 @@ def select_release(root: Path, repo: Path) -> tuple[Path, dict[str, Any]]:
         raise RuntimeBundleError("installed distribution does not match selected release")
     manifest = json.loads((release / "artifact" / "manifest.json").read_text(encoding="utf-8"))
     return release, manifest
+
+
+@dataclass(frozen=True)
+class EngineSource:
+    """A conventions distribution, by its engine repository.
+
+    `url` stays None while only a repository path is known: a declaration in
+    the target repository names a project, not the host that serves it.
+    """
+
+    repo: str
+    url: str | None = None
+    name: str | None = None
+
+    def same_as(self, other: EngineSource) -> bool:
+        return self.repo == other.repo and (
+            self.url is None or other.url is None or self.url == other.url
+        )
+
+    def label(self) -> str:
+        return re.sub(r"//[^/@]*@", "//", self.url) if self.url else self.repo
+
+
+@dataclass(frozen=True)
+class SourceChoice:
+    source: EngineSource
+    basis: str
+    own: bool  # the distribution that is running right now
+    explicit: bool  # named on the command line, not merely declared by the target
+
+
+@dataclass(frozen=True)
+class VersionChoice:
+    version: str
+    basis: str
+    pin: str | None
+    adopted: bool
+
+    @property
+    def override(self) -> bool:
+        return self.pin is not None and self.pin != self.version
+
+
+@dataclass(frozen=True)
+class InstalledRuntime:
+    root: Path
+    source: EngineSource
+    version: str
+
+
+def _version_key(version: str) -> tuple[int, ...]:
+    base, _separator, fix = version.partition("-fix.")
+    return (*(int(part) for part in base.split(".")), int(fix or 0))
+
+
+def supports_external_selection(version: str) -> bool:
+    return _version_key(version) >= _version_key(EXTERNAL_SELECTION_SINCE)
+
+
+def add_selection_arguments(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument(
+        "--conventions-version",
+        metavar="X.Y.Z",
+        help="Use this exact engine version for this run only; wins over the "
+        "repository's policy_version",
+    )
+    parser.add_argument(
+        "--conventions-source",
+        metavar="SOURCE",
+        help="Conventions distribution to use: installed distribution name, "
+        "owner/repo, or https URL of the engine repository",
+    )
+    parser.add_argument(
+        "--fetch-engine",
+        action="store_true",
+        help="Allow a verified source checkout of the exact release tag when "
+        "that version is not installed",
+    )
+    parser.add_argument(
+        "--project-config",
+        metavar="PATH",
+        help="Manifest (same schema as .project-policy.yml) for a repository "
+        "that has none",
+    )
+
+
+def _selection_arguments(options: argparse.Namespace) -> list[str]:
+    arguments = [
+        f"--{name.replace('_', '-')}={value}"
+        for name in ("conventions_version", "conventions_source", "project_config")
+        if (value := getattr(options, name)) is not None
+    ]
+    if options.fetch_engine:
+        arguments.append("--fetch-engine")
+    return arguments
+
+
+def own_source(root: Path | None = None) -> EngineSource:
+    """The distribution this manager belongs to."""
+    if not _VENDORED_EXPECTED_REPOSITORY and _identity is not None:
+        try:
+            own = _identity()
+        except RuntimeError as exc:
+            raise RuntimeBundleError(f"distribution identity unavailable: {exc}") from exc
+        fields = {
+            "engine_repo": own.engine_repo,
+            "remote_base": own.remote_base,
+            "distribution_name": own.distribution_name,
+        }
+    else:
+        # The launcher already matched this manifest against its embedded digest.
+        manifest_path = (root or _default_root()) / "current" / "artifact" / "manifest.json"
+        fields = _read_distribution(manifest_path)
+        if fields is None or fields["engine_repo"] != _expected_repository():
+            raise RuntimeBundleError("active release does not identify this distribution")
+    return EngineSource(
+        fields["engine_repo"],
+        f"{fields['remote_base'].rstrip('/')}/{fields['engine_repo']}",
+        fields["distribution_name"],
+    )
+
+
+def _read_distribution(manifest_path: Path) -> dict[str, str] | None:
+    try:
+        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeError, json.JSONDecodeError):
+        return None
+    distribution = manifest.get("distribution") if isinstance(manifest, dict) else None
+    if not isinstance(distribution, dict):
+        return None
+    fields = {
+        key: distribution.get(key)
+        for key in ("engine_repo", "remote_base", "distribution_name")
+    }
+    fields["policy_version"] = manifest.get("policy_version")
+    if (
+        not all(isinstance(value, str) and value for value in fields.values())
+        or manifest.get("repository") != fields["engine_repo"]
+        or VERSION_RE.fullmatch(fields["policy_version"]) is None
+    ):
+        return None
+    return fields
+
+
+def _runtime_search_parents(root: Path) -> list[Path]:
+    parents = [root.resolve().parent]
+    data_home = os.environ.get("XDG_DATA_HOME")
+    if data_home:
+        parents.append(Path(data_home).expanduser())
+    parents.append(Path.home() / ".local" / "share")
+    return list(dict.fromkeys(parents))
+
+
+def installed_runtimes(root: Path) -> list[InstalledRuntime]:
+    """Deployed conventions runtimes next to `root` and in the default locations.
+
+    Discovery only: nothing here is trusted. Each runtime is run through its
+    own launcher, which verifies itself with its own anchors. Directories
+    owned by another user are ignored, since anyone can create one in a
+    shared parent such as a temporary directory.
+    """
+    owners = {0, os.geteuid()} if hasattr(os, "geteuid") else None
+    found: dict[Path, InstalledRuntime] = {}
+    for parent in _runtime_search_parents(root):
+        try:
+            children = sorted(parent.iterdir())
+        except OSError:
+            continue
+        for child in children:
+            try:
+                candidate = child.resolve()
+                if owners is not None and candidate.stat().st_uid not in owners:
+                    continue
+            except (OSError, RuntimeError):
+                continue
+            if not os.access(candidate / "bin" / "policy-preflight", os.X_OK):
+                continue
+            fields = _read_distribution(
+                candidate / "current" / "artifact" / "manifest.json"
+            )
+            if fields is None:
+                continue
+            source = EngineSource(
+                fields["engine_repo"],
+                f"{fields['remote_base'].rstrip('/')}/{fields['engine_repo']}",
+                fields["distribution_name"],
+            )
+            found[candidate] = InstalledRuntime(
+                candidate, source, fields["policy_version"]
+            )
+    return list(found.values())
+
+
+def find_runtime(source: EngineSource, root: Path) -> InstalledRuntime | None:
+    matches = [
+        runtime
+        for runtime in installed_runtimes(root)
+        if runtime.root != root.resolve() and runtime.source.same_as(source)
+    ]
+    if len(matches) > 1:
+        raise RuntimeBundleError(
+            f"more than one installed runtime claims {source.label()}: "
+            + ", ".join(str(runtime.root) for runtime in matches)
+            + "; keep one, or run the intended launcher directly"
+        )
+    return matches[0] if matches else None
+
+
+def installed_versions(root: Path) -> list[str]:
+    try:
+        names = [path.name for path in (root / "releases").iterdir()]
+    except OSError:
+        return []
+    return sorted(
+        (
+            name
+            for name in names
+            if VERSION_RE.fullmatch(name)
+            and (root / "releases" / name / "VERIFIED").is_file()
+        ),
+        key=_version_key,
+    )
+
+
+def release_present(root: Path, version: str) -> bool:
+    """True even for a damaged release: it must fail verification, not be skipped."""
+    return VERSION_RE.fullmatch(version) is not None and os.path.lexists(
+        root / "releases" / version
+    )
+
+
+def _read_declaration(path: Path) -> list[tuple[int, str]]:
+    """Numbered lines with comments removed; empty when the file is absent."""
+    if not path.is_file():
+        return []
+    try:
+        text = path.read_text(encoding="utf-8", errors="replace")
+    except OSError as exc:
+        raise RuntimeBundleError(f"cannot read source declaration: {path}") from exc
+    return [
+        (number, re.split(r"(?:^|\s)#", line, maxsplit=1)[0])
+        for number, line in enumerate(text.splitlines(), start=1)
+    ]
+
+
+def _block(lines: list[tuple[int, str]], key: str) -> list[tuple[int, str]]:
+    """Lines of one top-level YAML key, including what follows it on its line."""
+    selected: list[tuple[int, str]] = []
+    inside = False
+    for number, line in lines:
+        if re.match(r"[^\s-]", line):
+            head = re.match(rf"{re.escape(key)}:(?=\s|$)", line)
+            inside = head is not None
+            line = line[head.end():] if head else ""
+        if inside and line.strip():
+            selected.append((number, line))
+    return selected
+
+
+def declared_sources(repo: Path, project_config: Path | None = None) -> dict[str, list[str]]:
+    """Engine repositories the target already refers to, each with its evidence.
+
+    Deliberately line-based: this module has no YAML parser. It reads the three
+    references that select an engine and nothing else.
+    """
+    found: dict[str, list[str]] = {}
+
+    def record(name: str, number: int, value: str, what: str) -> None:
+        found.setdefault(value, []).append(f"{name}:{number} {what}")
+
+    manifests = [repo / name for name in _MANIFEST_NAMES if (repo / name).is_file()]
+    if project_config is not None:
+        manifests = [project_config]
+    for path in manifests[:1]:
+        for number, line in _block(_read_declaration(path), "conventions_engine"):
+            match = re.search(r"(?:^|[\s{,])repo:\s*(['\"]?)([^'\"\s,}]+)\1", line)
+            if match is None or match.group(2).lower() in {"null", "~"}:
+                continue
+            if re.fullmatch(_REPO_PATH, match.group(2)) is None:
+                raise RuntimeBundleError(
+                    f"{path.name}:{number} conventions_engine.repo is not an "
+                    "engine repository path (owner/repo)"
+                )
+            record(path.name, number, match.group(2), "conventions_engine.repo")
+
+    workflows = repo / ".github" / "workflows"
+    if workflows.is_dir():
+        for path in sorted(workflows.iterdir()):
+            if path.suffix not in {".yml", ".yaml"}:
+                continue
+            for number, line in _read_declaration(path):
+                match = re.match(
+                    rf"\s*(?:-\s*)?uses:\s*['\"]?({_REPO_PATH})"
+                    r"/\.github/workflows/reusable-policy-check\.ya?ml@",
+                    line,
+                )
+                if match:
+                    record(f".github/workflows/{path.name}", number, match.group(1), "uses")
+
+    for number, line in _block(_read_declaration(repo / ".gitlab-ci.yml"), "include"):
+        match = re.search(
+            rf"(?:^|[\s{{,-])project:\s*(['\"]?)({_REPO_PATH}-conventions)\1(?=[\s,}}]|$)",
+            line,
+        )
+        if match:
+            record(".gitlab-ci.yml", number, match.group(2), "include project")
+    return found
+
+
+def _requested_source(value: str, own: EngineSource, root: Path) -> EngineSource:
+    if "://" in value or "@" in value:
+        # The value is never echoed: it may carry a credential.
+        problem = RuntimeBundleError(
+            "--conventions-source URL must be https://<host>/<group>/<repo>, "
+            "without credentials, query or fragment"
+        )
+        try:
+            parts = urlsplit(value)
+        except ValueError as exc:
+            raise problem from exc
+        path = parts.path.strip("/").removesuffix(".git")
+        if (
+            parts.scheme != "https"
+            or re.fullmatch(r"[A-Za-z0-9.-]+(?::\d+)?", parts.netloc) is None
+            or parts.query
+            or parts.fragment
+            or re.fullmatch(_REPO_PATH, path) is None
+        ):
+            raise problem
+        return EngineSource(path, f"https://{parts.netloc.lower()}/{path}")
+    if "/" in value:
+        if re.fullmatch(_REPO_PATH, value) is None:
+            raise RuntimeBundleError("--conventions-source is not a valid owner/repo path")
+        return EngineSource(value)
+    if value == own.name:
+        return own
+    installed = {runtime.source for runtime in installed_runtimes(root)}
+    matches = [source for source in installed if source.name == value]
+    if len(matches) != 1:
+        known = sorted({str(own.name), *(str(source.name) for source in installed)})
+        raise RuntimeBundleError(
+            f"--conventions-source {value!r} "
+            + ("names more than one" if matches else "is not an")
+            + f" installed distribution (installed: {', '.join(known)}); "
+            "pass owner/repo or the https URL of the engine repository"
+        )
+    return matches[0]
+
+
+def resolve_source(
+    repo: Path,
+    requested: str | None,
+    own: EngineSource,
+    root: Path,
+    project_config: Path | None = None,
+) -> SourceChoice:
+    declared = declared_sources(repo, project_config)
+    evidence = "; ".join(
+        f"{value} ({', '.join(places)})" for value, places in declared.items()
+    )
+    if len(declared) > 1:
+        raise RuntimeBundleError(
+            f"target repository declares more than one conventions source: {evidence}; "
+            "make the declarations agree"
+        )
+    if requested is not None:
+        source = _requested_source(requested, own, root)
+        if declared and source.repo not in declared:
+            raise RuntimeBundleError(
+                f"--conventions-source {source.label()} contradicts the target "
+                f"repository, which declares {evidence}"
+            )
+        basis = "--conventions-source"
+    elif declared:
+        source = EngineSource(next(iter(declared)))
+        basis = ", ".join(declared[source.repo])
+    else:
+        source = own
+        basis = "running distribution; the repository declares no source"
+    if source.same_as(own):
+        return SourceChoice(own, basis, True, requested is not None)
+    return SourceChoice(source, basis, False, requested is not None)
+
+
+def choose_version(
+    requested: str | None,
+    pin: tuple[str, str] | None,
+    *,
+    adopted: bool,
+    available: Sequence[str],
+) -> VersionChoice:
+    """Explicit flag, then the manifest pin, then an error. Never "current"."""
+    if requested is not None:
+        if VERSION_RE.fullmatch(requested) is None:
+            raise RuntimeBundleError(
+                "--conventions-version must be one exact version, X.Y.Z or X.Y.Z-fix.N"
+            )
+        if pin is None:
+            basis = "--conventions-version; the repository has not adopted conventions"
+        elif requested == pin[0]:
+            basis = f"--conventions-version, same as {pin[1]} policy_version"
+        else:
+            basis = (
+                f"--conventions-version; overrides {pin[1]} policy_version "
+                f"{pin[0]} for this run only"
+            )
+        return VersionChoice(requested, basis, pin[0] if pin else None, adopted)
+    if pin is None:
+        raise RuntimeBundleError(
+            "target repository has no project policy manifest "
+            "(.project-policy.yml), so nothing selects a conventions version; "
+            "pass --conventions-version X.Y.Z "
+            f"(installed: {', '.join(available) or 'none'})"
+        )
+    if not adopted and VERSION_RE.fullmatch(pin[0]) is None:
+        raise RuntimeBundleError(f"{pin[1]} policy_version must be one exact version")
+    return VersionChoice(pin[0], f"{pin[1]} policy_version", pin[0], adopted)
+
+
+def require_external_selection_support(choice: VersionChoice) -> None:
+    """An old engine only knows "the manifest pins me"; diagnose anything else."""
+    if (choice.adopted and not choice.override) or supports_external_selection(
+        choice.version
+    ):
+        return
+    reason = (
+        "run in place of the version a repository pins"
+        if choice.override
+        else "check a repository that has no project policy manifest"
+    )
+    raise RuntimeBundleError(
+        f"policy engine {choice.version} cannot {reason}: this needs "
+        f"{EXTERNAL_SELECTION_SINCE} or newer"
+    )
+
+
+def selection_line(
+    source: EngineSource,
+    source_basis: str,
+    version: str,
+    version_basis: str,
+    artifact: str,
+) -> str:
+    return (
+        f"selection: source={source.label()} ({source_basis}) "
+        f"version={version} ({version_basis}) artifact={artifact}"
+    )
+
+
+def missing_engine_message(source: EngineSource, version: str, root: Path) -> str:
+    name = source.name or source.repo.rsplit("/", 1)[-1]
+    archive = (
+        f"{name}-v{version}-cp{sys.version_info.major}{sys.version_info.minor}.tar.gz"
+    )
+    return (
+        f"{name} {version} is not installed in {root} "
+        f"(installed: {', '.join(installed_versions(root)) or 'none'}) and no other "
+        f"version is used instead. Install the bundle published with that release of "
+        f"{source.label()}:\n"
+        f"  sha256sum -c {archive}.sha256 && tar -xzf {archive} && "
+        f"./{name}-v{version}/install.sh --root {shlex.quote(str(root))}\n"
+        "or rerun the same command with --fetch-engine to use a verified checkout of its "
+        f"tag v{version} (with --offline: only if already cached)"
+    )
+
+
+def missing_source_message(choice: SourceChoice, own: EngineSource, root: Path) -> str:
+    source = choice.source
+    if choice.explicit:
+        remedy = (
+            "Install its runtime bundle, or add --fetch-engine to use a verified "
+            "source checkout of it"
+        )
+    else:
+        remedy = (
+            "Install its runtime bundle. A declaration in the target repository "
+            "never authorises fetching code; to run it from source, name it "
+            "yourself: --conventions-source https://<host>/"
+            f"{source.repo} --fetch-engine"
+        )
+    return (
+        f"no installed runtime of conventions source {source.label()} "
+        f"({choice.basis}); searched "
+        + ", ".join(str(parent) for parent in _runtime_search_parents(root))
+        + f". The running distribution is {own.label()} and is not used instead. "
+        + remedy
+    )
+
+
+def delegate(
+    runtime: InstalledRuntime,
+    repo: Path,
+    options: argparse.Namespace,
+    arguments: Sequence[str],
+    pin: str | None,
+) -> NoReturn:
+    """Replace this process with another distribution's own launcher.
+
+    `arguments` excludes the selection options, which a launcher older than
+    EXTERNAL_SELECTION_SINCE would not understand.
+    """
+    if os.environ.get(_DELEGATED_ENV):
+        raise RuntimeBundleError(
+            f"{runtime.source.label()} was handed this run and tried to hand it on; "
+            f"its installed identity is inconsistent ({runtime.root})"
+        )
+    if supports_external_selection(runtime.version):
+        arguments = [*arguments, *_selection_arguments(options)]
+    elif (
+        pin is None
+        or options.project_config is not None
+        or options.conventions_version not in {None, pin}
+    ):
+        raise RuntimeBundleError(
+            f"the active {runtime.source.label()} release {runtime.version} in "
+            f"{runtime.root} only runs the version a repository pins; activate "
+            f"{EXTERNAL_SELECTION_SINCE} or newer there to select another version or "
+            "to check a repository without a manifest"
+        )
+    launcher = str(runtime.root / "bin" / "policy-preflight")
+    sys.stdout.flush()
+    os.execve(
+        launcher,
+        [launcher, "--repo", str(repo), *arguments],
+        {**os.environ, _DELEGATED_ENV: "1"},
+    )
+
+
+def _exec_preflight(release: Path, repo: Path, arguments: Sequence[str]) -> NoReturn:
+    python = str(_venv_python(release / "venv"))
+    sys.stdout.flush()
+    os.execve(
+        python,
+        [python, "-I", "-m", "policy_check.preflight", "--repo", str(repo), *arguments],
+        {
+            key: value
+            for key, value in os.environ.items()
+            if key not in {"PYTHONPATH", "PYTHONHOME", _DELEGATED_ENV}
+        },
+    )
+
+
+def run_release(
+    root: Path,
+    repo: Path,
+    source: SourceChoice,
+    choice: VersionChoice,
+    options: argparse.Namespace,
+    arguments: Sequence[str],
+) -> NoReturn:
+    """Replace this process with the installed release of the chosen version."""
+    release, manifest = select_release(root, repo, choice.version)
+    if supports_external_selection(choice.version):
+        arguments = [*arguments, *_selection_arguments(options)]
+    else:
+        # That release's preflight has no selection line of its own.
+        print(
+            selection_line(
+                source.source,
+                source.basis,
+                choice.version,
+                choice.basis,
+                f"installed-bundle {manifest['release_tag']}@{manifest['release_commit']}",
+            )
+        )
+    _exec_preflight(
+        release,
+        repo,
+        [
+            "--installed-manifest",
+            str(release / "artifact" / "manifest.json"),
+            *arguments,
+        ],
+    )
+
+
+def _execute(root: Path, repo: Path, forwarded: Sequence[str]) -> NoReturn:
+    parser = argparse.ArgumentParser(
+        prog="policy-preflight", add_help=False, allow_abbrev=False
+    )
+    add_selection_arguments(parser)
+    options, arguments = parser.parse_known_args(list(forwarded))
+    project_config = (
+        Path(options.project_config).expanduser() if options.project_config else None
+    )
+    pin = manifest_pin(repo)
+    adopted = pin is not None
+    if project_config is not None:
+        if adopted:
+            raise RuntimeBundleError(
+                "--project-config is only for a repository without a manifest; "
+                f"this one has {pin[1]}"
+            )
+        pin = (
+            _extract_policy_version(project_config),
+            f"--project-config {project_config.name}",
+        )
+    own = own_source(root)
+    source = resolve_source(
+        repo, options.conventions_source, own, root, project_config
+    )
+    if not source.own:
+        runtime = find_runtime(source.source, root)
+        if runtime is not None:
+            delegate(runtime, repo, options, arguments, pin[0] if pin else None)
+        if not (source.explicit and options.fetch_engine):
+            raise RuntimeBundleError(missing_source_message(source, own, root))
+    choice = choose_version(
+        options.conventions_version,
+        pin,
+        adopted=adopted,
+        available=installed_versions(root) if source.own else (),
+    )
+    require_external_selection_support(choice)
+    if source.own and release_present(root, choice.version):
+        run_release(root, repo, source, choice, options, arguments)
+    if not options.fetch_engine:
+        raise RuntimeBundleError(
+            missing_engine_message(source.source, choice.version, root)
+        )
+    # The active release only orchestrates here: it resolves the exact engine
+    # from the verified source cache and is never the engine itself.
+    active = (root / "current").resolve().name
+    release, _manifest = select_release(root, repo, active)
+    _exec_preflight(release, repo, [*arguments, *_selection_arguments(options)])
 
 
 def activate(root: Path, skill_target: Path, version: str) -> None:
@@ -1520,23 +2173,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                     raise RuntimeBundleError(
                         "forwarded engine authority option conflicts with exact-version selection"
                     )
-                release, _manifest = select_release(root, repo)
-                python = _venv_python(release / "venv")
-                command = [
-                    str(python),
-                    "-I",
-                    "-m",
-                    "policy_check.preflight",
-                    "--repo",
-                    str(repo),
-                    "--installed-manifest",
-                    str(release / "artifact" / "manifest.json"),
-                    *forwarded,
-                ]
-                env = dict(os.environ)
-                env.pop("PYTHONPATH", None)
-                env.pop("PYTHONHOME", None)
-                os.execvpe(command[0], command, env)
+                _execute(root, repo, forwarded)
     except RuntimeBundleError as exc:
         print(f"ERROR: {exc}", file=sys.stderr)
         return 1
