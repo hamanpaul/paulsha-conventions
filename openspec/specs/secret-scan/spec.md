@@ -127,7 +127,8 @@ author 與 committer 姓名與 email，命中歸類為 `identity`；commit 訊�
 ### Requirement: 未掃描的 commit 範圍不得回報為通過
 R-21 在有 PR context 但 commit 範圍不完整時 MUST 至少回報 WARN 並說明原因，包括 base 或
 head 不在本機，或 shallow clone 截斷 PR 或 base 的歷史，以致無法確定哪些 commit 屬於
-這個 PR。沒有 PR context 時 tree 掃描 MUST 照常執行，
+這個 PR。provider 指定的 base 或 head commit 不在本機時 MUST NOT 改掃其他 revision。
+沒有 PR context 時 tree 掃描 MUST 照常執行，
 且訊息 MUST 說明 commit 範圍未評估。
 
 #### Scenario: shallow clone 不當成通過

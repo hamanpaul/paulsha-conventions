@@ -101,17 +101,17 @@ def _resolve_commit(root: Path, revision: str) -> str | None:
 def _pr_commits(ctx: RuleContext) -> tuple[list[str], str, str]:
     """PR 會帶進 base 的 commits，以及範圍的 base 與 head；算不出來時拋 GitScanError。"""
     root = ctx.repo_root
-    candidates = [ctx.pr_base_sha] if ctx.pr_base_sha else []
-    if ctx.pr_base_ref:
-        candidates.append(f"refs/remotes/origin/{ctx.pr_base_ref}")
-    if not candidates:
+    # provider 指定的 commit 不在 clone 時不改掃別的 revision，否則結果不屬於這個 PR。
+    wanted = ctx.pr_base_sha or (
+        ctx.pr_base_ref and f"refs/remotes/origin/{ctx.pr_base_ref}"
+    )
+    if not wanted:
         raise GitScanError("the PR base is unknown")
-    base = next(filter(None, (_resolve_commit(root, c) for c in candidates)), None)
+    base = _resolve_commit(root, wanted)
     if base is None:
         raise GitScanError("the PR base commit is not in this clone")
-    # CI checkout 的 HEAD 是平台合成的 merge commit，不屬於 PR；優先用 event 給的 head。
-    head = ctx.pr_head_sha and _resolve_commit(root, ctx.pr_head_sha)
-    head = head or _resolve_commit(root, "HEAD")
+    # CI checkout 的 HEAD 是平台合成的 merge commit，不屬於 PR；有 event 給的 head 就用它。
+    head = _resolve_commit(root, ctx.pr_head_sha or "HEAD")
     if not head:
         raise GitScanError("the PR head commit is not in this clone")
     commits = list_commits(root, head, f"^{base}")
@@ -187,12 +187,6 @@ class R21SecretScan:
                 scope = f"{len(commits)} PR commit(s) in {base[:12]}..{head[:12]} scanned."
                 if skipped:
                     scope += f" {skipped} binary file version(s) in PR commits not read."
-                if ctx.pr_head_sha and head != ctx.pr_head_sha:
-                    floor = Status.WARN
-                    scope += (
-                        f" PR head {ctx.pr_head_sha[:12]} is not in this clone, so HEAD was "
-                        "scanned instead; the PR's own commits may differ."
-                    )
             except GitScanError as exc:
                 floor = Status.WARN
                 gap = "PR commit range"

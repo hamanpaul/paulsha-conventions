@@ -482,10 +482,15 @@ def test_unknown_base_warns_instead_of_passing(repo, overrides, reason):
     assert reason in result.message
 
 
-def test_unknown_head_scans_what_is_here_but_does_not_pass(repo):
-    result = repo.check(pr_head_sha="0" * 39 + "1")
+@pytest.mark.parametrize("missing", ["pr_head_sha", "pr_base_sha"])
+def test_missing_provider_commit_is_not_replaced_by_another_revision(repo, missing):
+    """HEAD 與 origin/main 都可用且範圍內有命中，但那不是 provider 指定的 revision。"""
+    repo.add_then_delete("a.txt", f"{HOME}x\n")
+    assert repo.check().status == Status.FAIL
+    result = repo.check(**{missing: "0" * 39 + "1"})
     assert result.status == Status.WARN
-    assert "is not in this clone" in result.message
+    assert "NOT evaluated" in result.message and result.detail == ""
+    assert result.unevaluated_part == "PR commit range"
 
 
 def test_shallow_clone_warns_instead_of_passing(repo, tmp_path):
