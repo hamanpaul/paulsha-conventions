@@ -67,15 +67,15 @@
   runtime of it, plus `--fetch-engine` if it is not installed. To move the
   repository to the newer version, follow the normal release/rollout process.
 
-## `--conventions-version` is an unrecognized argument
+## install.sh refuses to replace the skill link
 
-- **Symptom:** the deployed launcher rejects the option although a new enough
-  release is installed.
-- **Why:** the launcher belongs to the active release. Installing an older bundle
-  also activates it, and releases before 1.0.20 do not know these options.
-- **Fix:** `policy-runtime-bundle activate --version <newest installed>`; the
-  install command that preflight prints already ends with it. The active release
-  does not affect which version a repository's pin selects.
+- **Symptom:** `refusing to replace skill symlink outside runtime root` when
+  installing a second distribution, or a bundle beside a source-checkout skill.
+- **Why:** `~/.agents/skills/preflight-ci` belongs to the other installation, and
+  an installer never takes over a link it does not own.
+- **Fix:** give the new installation its own location:
+  `./install.sh --root <root> --skill-target <root>/skills/preflight-ci`. The
+  existing skill still finds and uses it.
 
 ## No installed runtime of a declared source
 

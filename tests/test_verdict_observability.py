@@ -13,7 +13,9 @@ from policy_check import cli, pr_context
 from policy_check.report import emit
 from policy_check.rules.base import RuleContext, RuleResult, Status, not_evaluated
 from policy_check.rules.r09_code_changelog_sync import R09CodeChangelogSync
+from policy_check.rules.r11_pr_body_checklist import R11PrBodyChecklist
 from policy_check.rules.r18_docs_sync import R18DocsSync
+from policy_check.rules.r24_moc_alignment import R24MocAlignment
 
 ROOT = Path(__file__).resolve().parent.parent
 PR_RULES = ("R-09", "R-10", "R-11", "R-12", "R-17", "R-18")
@@ -22,8 +24,7 @@ PR_RULES = ("R-09", "R-10", "R-11", "R-12", "R-17", "R-18")
 @pytest.fixture(autouse=True)
 def isolate_provider(monkeypatch):
     for name in (
-        "CI_MERGE_REQUEST_IID", "GITHUB_EVENT_PATH", "GITHUB_ACTIONS",
-        "GITHUB_STEP_SUMMARY", "POLICY_PR_LABELS_FILE",
+        "CI_MERGE_REQUEST_IID", "GITHUB_EVENT_PATH", "POLICY_PR_LABELS_FILE",
     ):
         monkeypatch.delenv(name, raising=False)
 
@@ -113,6 +114,111 @@ def test_changes_known_distinguishes_empty_diff_from_missing_base(repo):
     assert pr_context.changed_files("main", repo) == []
     assert pr_context.changes_known("does-not-exist", repo) is False
     assert pr_context.changes_known(None, repo) is False
+
+
+def _symbol_removing_branch(repo: Path) -> None:
+    """main 有 `compute_total` 且 README 引用它；目前分支刪掉它但沒改 README。"""
+    (repo / "README.md").write_text("Call `compute_total` first.\n", encoding="utf-8")
+    (repo / "api.py").write_text("def compute_total():\n    return 1\n", encoding="utf-8")
+    _git(repo, "add", ".")
+    _git(repo, "commit", "-qm", "base")
+    _git(repo, "update-ref", "refs/remotes/origin/main", "HEAD")
+    _git(repo, "checkout", "-qb", "feature/x")
+    (repo / "api.py").write_text("", encoding="utf-8")
+    _git(repo, "commit", "-qam", "remove")
+
+
+def test_r22_names_the_part_a_bare_run_cannot_see(repo, monkeypatch, capsys):
+    _symbol_removing_branch(repo)
+    assert cli.main(["--repo", str(repo), "--only", "R-22"]) == 0
+    out = capsys.readouterr().out
+    assert "- pass: 1 (1 only partly evaluated)" in out
+    assert "> NOT evaluated: R-22 (symbols removed by this change)" in out
+
+    monkeypatch.setattr(pr_context, "load_pr_meta", lambda: {
+        "provider": "github", "pr_base_ref": "main", "pr_head_ref": "feature/x",
+    })
+    assert cli.main(["--repo", str(repo), "--only", "R-22"]) == 1
+
+
+def test_r22_does_not_pass_a_pr_whose_base_is_missing(repo, monkeypatch, capsys):
+    _symbol_removing_branch(repo)
+    _git(repo, "update-ref", "-d", "refs/remotes/origin/main")
+    _git(repo, "branch", "-D", "main")
+    _event(repo, monkeypatch)
+    cli.main(["--repo", str(repo), "--only", "R-22"])
+    out = capsys.readouterr().out
+    assert "R-22 — warn" in out and "not evaluated" in out
+
+
+def test_r22_uses_the_base_commit_gitlab_provides(repo, monkeypatch):
+    _symbol_removing_branch(repo)
+    base = _git(repo, "rev-parse", "main")
+    _git(repo, "update-ref", "-d", "refs/remotes/origin/main")
+    _git(repo, "branch", "-D", "main")
+    monkeypatch.setenv("CI_MERGE_REQUEST_IID", "3")
+    monkeypatch.setenv("CI_MERGE_REQUEST_TARGET_BRANCH_NAME", "main")
+    monkeypatch.setenv("CI_MERGE_REQUEST_DIFF_BASE_SHA", base)
+    assert cli.main(["--repo", str(repo), "--only", "R-22"]) == 1
+
+
+@pytest.mark.parametrize("in_pr", [False, True])
+def test_r24_reports_unknown_static_freshness(tmp_path, in_pr):
+    context = RuleContext(
+        repo_root=tmp_path, profile="flat", policy_version="1.0.0",
+        config={"moc": {"static": "MOC.md", "triggers": ["src/**"]}},
+        provider="github" if in_pr else None, changes_known=False,
+    )
+    result = R24MocAlignment().check(context)
+    assert result.unevaluated_part == "static MOC freshness"
+    assert result.status == (Status.WARN if in_pr else Status.PASS)
+
+
+def test_r21_names_the_unscanned_commit_range(repo, capsys):
+    cli.main(["--repo", str(repo), "--only", "R-21"])
+    assert "> NOT evaluated: R-21 (PR commit range)" in capsys.readouterr().out
+
+
+def test_diff_of_another_commit_is_not_taken_for_the_pr(repo):
+    main = _git(repo, "rev-parse", "HEAD")
+    _git(repo, "checkout", "-qb", "feature/x")
+    (repo / "a.py").write_text("x = 1\n", encoding="utf-8")
+    _git(repo, "add", ".")
+    _git(repo, "commit", "-qm", "pr")
+    head = _git(repo, "rev-parse", "HEAD")
+    assert pr_context.changes_known("main", repo, None, head) is True
+    _git(repo, "checkout", "-q", main)  # pull_request_target 的預設 checkout
+    assert pr_context.changes_known("main", repo, None, head) is False
+
+
+@pytest.mark.parametrize(("name", "extra", "expected"), [
+    ("absent", {}, Status.SKIP),
+    ("empty", {"CI_MERGE_REQUEST_DESCRIPTION": ""}, Status.PASS),
+    ("cut", {
+        "CI_MERGE_REQUEST_DESCRIPTION": "- [x] a",
+        "CI_MERGE_REQUEST_DESCRIPTION_IS_TRUNCATED": "true",
+    }, Status.WARN),
+    ("cut after an unchecked box", {
+        "CI_MERGE_REQUEST_DESCRIPTION": "- [ ] a",
+        "CI_MERGE_REQUEST_DESCRIPTION_IS_TRUNCATED": "true",
+    }, Status.FAIL),
+])
+def test_gitlab_description_is_not_assumed_complete(repo, monkeypatch, name, extra, expected):
+    for key in ("CI_MERGE_REQUEST_DESCRIPTION", "CI_MERGE_REQUEST_DESCRIPTION_IS_TRUNCATED"):
+        monkeypatch.delenv(key, raising=False)
+    monkeypatch.setenv("CI_MERGE_REQUEST_IID", "3")
+    for key, value in extra.items():
+        monkeypatch.setenv(key, value)
+    assert R11PrBodyChecklist().check(cli.build_context(_args(repo))).status == expected
+
+
+def test_empty_cli_options_are_not_a_pr(repo):
+    args = _args(repo)
+    args.pr_title = args.pr_body = args.pr_base_ref = args.pr_head_ref = ""
+    context = cli.build_context(args)
+    assert not context.has_pr_context
+    args.pr_title = "fix: x"
+    assert cli.build_context(args).pr_body == ""
 
 
 # --- 陷阱 2：labels ------------------------------------------------------------
@@ -265,6 +371,12 @@ def test_report_header_binds_revision_and_context(repo, monkeypatch, capsys):
     assert "PR head " + "b" * 40 in out
     assert "PR context: GitHub pull_request event" in out
     assert "PR labels: 1 from GitHub event snapshot" in out
+
+
+def test_engine_checkout_does_not_make_the_tree_dirty(repo):
+    (repo / ".policy-engine").mkdir()
+    (repo / ".policy-engine" / "x").write_text("x", encoding="utf-8")
+    assert pr_context.tested_revision(repo) == _git(repo, "rev-parse", "HEAD")
 
 
 def test_dirty_tree_is_not_reported_as_the_commit(repo):

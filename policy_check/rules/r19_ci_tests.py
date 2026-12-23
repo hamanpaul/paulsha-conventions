@@ -50,47 +50,18 @@ _PYTHON = re.compile(r"python(?:3(?:\.\d+)?)?")
 _PYTEST = frozenset({"pytest", "py.test"})
 _TEST_MODULES = frozenset({"pytest", "unittest"})
 
-# Launchers that can wrap a test command without R-19 being able to vouch for it, mapped
-# to the token that must precede the wrapped command (None: it follows directly).  A
-# closed list: add an entry when a real repository needs it, not to chase shell syntax.
-_LAUNCHERS: dict[str, str | None] = {
-    "uv": "run",
-    "uvx": None,
-    "poetry": "run",
-    "pipenv": "run",
-    "pdm": "run",
-    "hatch": "run",
-    "coverage": "run",
-    "tox": "--",
-    "nox": "--",
-    "env": None,
-    "time": None,
-    "timeout": None,
-    "xvfb-run": None,
-}
+# Forms that run a test command R-19 cannot vouch for: ``uv run`` and a shell script.  Add
+# another launcher when a real repository needs it, not to chase shell syntax.
 _SHELLS = frozenset({"bash", "sh"})
 # These print or search their arguments, so a script quoted there never runs.
 _TEXT_COMMANDS = frozenset({"echo", "printf", "grep"})
+# uv options that consume the next token; without this, ``uv run --with pytest ruff`` would
+# look like a test run.  A missing entry can turn FAIL into WARN or the reverse, never PASS.
 _UV_VALUE_OPTIONS = frozenset({
     "-C", "-p", "-w",
     "--directory", "--env-file", "--extra", "--from", "--group", "--no-group", "--only-group",
     "--package", "--project", "--python", "--with", "--with-editable", "--with-requirements",
 })
-# Options that consume the next token; without this, ``uvx --with pytest ruff`` would look
-# like a test run.  Per launcher, since ``-p`` takes a value for uv but not for coverage or
-# time.  An unlisted option is skipped alone and its value is then read as the wrapped
-# command, which can turn FAIL into WARN or the reverse, but never into PASS.
-_VALUE_OPTIONS: dict[str, frozenset[str]] = {
-    "uv": _UV_VALUE_OPTIONS,
-    "uvx": _UV_VALUE_OPTIONS,
-    "pdm": frozenset({"-p", "--project"}),
-    "hatch": frozenset({"-e", "--env"}),
-    "coverage": frozenset({"--data-file", "--include", "--omit", "--rcfile", "--source"}),
-    "env": frozenset({"-C", "-u"}),
-    "timeout": frozenset({"-s", "--signal"}),
-    "xvfb-run": frozenset({"-e", "-s", "--server-args"}),
-}
-_NUMBER_OR_DURATION = re.compile(r"\d+(?:\.\d+)*[smhd]?")
 _STEP_OUTPUT_REFERENCE = re.compile(
     r"\bsteps\.([A-Za-z_][A-Za-z0-9_-]*)\.outputs(?:\.|\b)"
 )
@@ -203,13 +174,7 @@ def _command_runs_tests(command: str) -> bool:
 
 
 def _launcher_wraps_tests(tokens: list[str]) -> bool:
-    """Whether a known launcher wraps a command R-19 would accept on its own.
-
-    Only options, assignments and numbers may stand between the two; any other word is a
-    different program (``timeout 5 grep pytest``), so the command merely mentions tests.
-    A program outside the list counts only when it is handed a shell script to run
-    (``docker run … sh -c "pytest"``).
-    """
+    """Whether ``uv run`` or a shell script wraps a command R-19 would accept on its own."""
     if not tokens:
         return False
     launcher = tokens[0].rsplit("/", 1)[-1]
@@ -221,31 +186,12 @@ def _launcher_wraps_tests(tokens: list[str]) -> bool:
                 return _run_has_test_command(script) or _run_has_unsupported_form(script)
             rest = rest[1:]
         return False
-    if launcher not in _LAUNCHERS:
-        return launcher not in _TEXT_COMMANDS and any(
-            _launcher_wraps_tests(rest[index:])
-            for index, token in enumerate(rest)
-            if token.rsplit("/", 1)[-1] in _SHELLS
-        )
-    entry = _LAUNCHERS[launcher]
-    if entry is not None:
-        if entry not in rest:
-            return False
-        rest = rest[rest.index(entry) + 1:]
-    while rest:
-        if _tokens_run_tests(rest) or _is_test_module(rest):
-            return True
-        if rest[0] in _VALUE_OPTIONS.get(launcher, ()):
-            rest = rest[2:]
-        elif (
-            rest[0].startswith("-")
-            or _ASSIGNMENT.fullmatch(rest[0])
-            or _NUMBER_OR_DURATION.fullmatch(rest[0])
-        ):
-            rest = rest[1:]
-        else:
-            return _launcher_wraps_tests(rest)
-    return False
+    if launcher != "uv" or "run" not in rest:
+        return False
+    rest = rest[rest.index("run") + 1:]
+    while rest and not _is_test_module(rest) and rest[0].startswith("-"):
+        rest = rest[2:] if rest[0] in _UV_VALUE_OPTIONS else rest[1:]
+    return _tokens_run_tests(rest) or _is_test_module(rest)
 
 
 def _released_engine_accepted(command: str, tokens: list[str]) -> bool:

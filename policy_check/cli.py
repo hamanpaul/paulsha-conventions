@@ -29,16 +29,18 @@ def build_context(
     else:
         conf = cfg.load_external(repo_root, project_config)
     pr_meta = prc.load_pr_meta()
-    base_ref = _first_known(pr_meta.get("pr_base_ref"), args.pr_base_ref)
+    # 真的 PR 不會有空白的標題或分支；push pipeline 照樣傳空字串時，那就是沒有 PR。
+    title, base_arg, head_arg = (
+        value or None for value in (args.pr_title, args.pr_base_ref, args.pr_head_ref)
+    )
+    cli_context = any((title, base_arg, head_arg, args.pr_body))
+    body = args.pr_body if cli_context else None
+    base_ref = _first_known(pr_meta.get("pr_base_ref"), base_arg)
     base_sha = pr_meta.get("pr_base_sha")
     repo_visibility = (
         pr_meta.get("repo_visibility")
         or args.repo_visibility
         or "unknown"
-    )
-    cli_context = any(
-        value is not None
-        for value in (args.pr_title, args.pr_body, args.pr_base_ref, args.pr_head_ref)
     )
     if pr_meta.get("pr_labels") is not None:
         labels = pr_meta["pr_labels"]
@@ -51,14 +53,17 @@ def build_context(
         profile=conf["policy_profile"],
         policy_version=conf["policy_version"],
         config=conf,
-        pr_title=_first_known(pr_meta.get("pr_title"), args.pr_title),
-        pr_body=_first_known(pr_meta.get("pr_body"), args.pr_body),
+        pr_title=_first_known(pr_meta.get("pr_title"), title),
+        pr_body=_first_known(pr_meta.get("pr_body"), body),
+        pr_body_truncated=bool(pr_meta.get("pr_body_truncated")),
         pr_labels=labels,
         pr_base_ref=base_ref,
-        pr_head_ref=_first_known(pr_meta.get("pr_head_ref"), args.pr_head_ref),
+        pr_head_ref=_first_known(pr_meta.get("pr_head_ref"), head_arg),
         repo_visibility=repo_visibility,
         changed_files=prc.changed_files(base_ref, repo_root, base_sha),
-        changes_known=prc.changes_known(base_ref, repo_root, base_sha),
+        changes_known=prc.changes_known(
+            base_ref, repo_root, base_sha, pr_meta.get("pr_head_sha")
+        ),
         latest_tag=prc.latest_tag(repo_root),
         provider=pr_meta.get("provider"),
         pr_head_sha=pr_meta.get("pr_head_sha"),

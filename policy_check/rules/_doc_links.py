@@ -45,10 +45,14 @@ def git_tracked(root: Path, rev: str | None = None) -> set[str]:
     return {l.strip() for l in out.splitlines() if l.strip()}
 
 
-def resolve_base(root: Path, base_ref: str | None) -> str | None:
-    if not base_ref:
-        return None
-    for cand in (base_ref, f"origin/{base_ref}"):
+def resolve_base(
+    root: Path, base_ref: str | None, base_sha: str | None = None
+) -> str | None:
+    """diff 的 base commit；`base_sha` 是 provider 直接給的 commit，優先於 ref 名稱。"""
+    candidates = [base_sha] if base_sha else []
+    if base_ref:
+        candidates += [base_ref, f"origin/{base_ref}"]
+    for cand in candidates:
         try:
             sha = subprocess.check_output(
                 ["git", "-C", str(root), "rev-parse", "--verify", "-q", f"{cand}^{{commit}}"],

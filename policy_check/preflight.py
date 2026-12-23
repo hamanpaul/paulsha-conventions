@@ -1376,10 +1376,11 @@ def _gate_result(name: str, status: str, started: float, detail: str = "") -> No
 def _bounded_command_diagnostic(
     result: subprocess.CompletedProcess[str],
 ) -> str:
-    text = (result.stderr or result.stdout).strip()
-    if not text:
-        return ""
+    # 失敗的規則列在 stdout；stderr 可能只有一則警告，不能讓它蓋掉規則名稱。
+    text = result.stdout if ":x:" in result.stdout else result.stderr or result.stdout
     lines = [line.strip() for line in text.splitlines() if line.strip()]
+    if not lines:
+        return ""
     failure_lines = [line for line in lines if ":x:" in line]
     if failure_lines:
         selected = failure_lines[:3]

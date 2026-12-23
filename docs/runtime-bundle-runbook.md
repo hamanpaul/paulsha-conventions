@@ -226,7 +226,10 @@ git work tree 內（以 git 管理的 HOME 除外）的目錄一律不採用，�
 
 ### 版本未安裝時
 
-預設為 hard failure，不碰網路，訊息附上安裝該 bundle 的指令。加上 `--fetch-engine`
+預設為 hard failure，不碰網路，訊息附上安裝該 bundle 的指令。預設 skill 位置
+（`~/.agents/skills/preflight-ci`）已屬於另一個 distribution 或 source checkout 時，
+installer 會拒絕接管，須另給 `--skill-target <PATH>`；印出的指令會自動帶上。加上
+`--fetch-engine`
 才允許改用 source checkout：
 
 1. 以 `git ls-remote` 將 `vX.Y.Z` 解析為完整 commit SHA；
@@ -235,14 +238,15 @@ git work tree 內（以 git 管理的 HOME 除外）的目錄一律不採用，�
 3. 記錄版本與 SHA 的對應。日後 tag 指向不同 commit 時拒絕執行。
 
 已安裝的 release 一律優先於 cache；已安裝但驗證失敗時直接 FAIL，不改用 cache。
-未安裝，而 repo 的 policy-check workflow 以完整 SHA pin 了引擎時，只有該 commit 的
-`VERSION` 等於所求版本才採用；以 tag pin 或版本不符時改依上述步驟取得。多個程序同時
+直接執行 `policy-preflight`、該版本未安裝，而 repo 的 policy-check workflow 以完整 SHA
+pin 了引擎時，先採用該 commit，但 `VERSION` 必須等於所求版本；以 tag pin 或版本不符時
+改依上述步驟取得。skill 與 launcher 不看這個 pin，一律用 release tag。多個程序同時
 首次取得同一版本時共用一份 cache，先完成者的內容同樣經過驗證。
 cache 不寫入 runtime root，也不改變 active release。`--fetch-engine --offline`
 只用既有 cache，不執行任何可連網命令，缺漏時 FAIL 並指出來源與版本。
 
 可取用的來源只有：launcher 所屬 distribution、已安裝的 distribution，以及使用者以
-`--conventions-source` 明確指定者。目標 repo 的宣告本身不會觸發下載與執行。
+`--conventions-source` 明確指定者。目標 repo 宣告其他來源，不會觸發下載與執行。
 
 ### 未導入 conventions 的 repo
 

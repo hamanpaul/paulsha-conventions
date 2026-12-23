@@ -44,8 +44,8 @@ issue-id 建議放在 slug 開頭，但不是 R-12 必填欄位。
 | feature/Bad_Name 或 fix/Bad_Name（已啟用） | 任意來源 | FAIL，不落入 outside-scope |
 
 worktree head 不含前綴，只配對 slug；feature/example 與 fix/example 都要求
-wt/example/task。缺少 PR base/head 的非 PR context、GitLab provider、真實
-`policy-exempt:branch-name` label 的既有 PASS／NA／SKIP 語意不變。
+wt/example/task。GitLab provider 維持 NA，真實 `policy-exempt:branch-name` label 維持
+SKIP。缺少 PR base/head 時自 v1.0.20 起回報 skip（not evaluated），不再是 PASS。
 
 其他 base 仍維持 applicability 行為，例如 develop、release/1.0，及**未啟用**
 fix 時的 fix/example，R-12 顯示 outside scope。這不表示已驗證該類分支。

@@ -176,6 +176,7 @@ class R21SecretScan:
         identities = tier == "shareable" or visibility in {"public", "unknown"}
         history = _Findings((*CONTENT_DETECTORS, "identity"))
         floor = Status.PASS
+        gap = None
         if ctx.has_pr_context:
             try:
                 commits, base, head = _pr_commits(ctx)
@@ -191,11 +192,13 @@ class R21SecretScan:
                     )
             except GitScanError as exc:
                 floor = Status.WARN
+                gap = "PR commit range"
                 scope = (
                     f"PR commit range NOT evaluated: {exc}; content added and later deleted "
                     "inside this PR would be missed. Fetch the full history (fetch-depth: 0)."
                 )
         else:
+            gap = "PR commit range"
             scope = "PR commit range not evaluated (no PR context)."
         if unread:
             scope += f" {unread} tracked binary file(s) not read."
@@ -206,6 +209,7 @@ class R21SecretScan:
                 rule_id=self.rule_id,
                 status=floor,
                 message=f"No R-21 confidentiality hits under {terms}. {scope}",
+                unevaluated_part=gap,
             )
 
         status = floor
@@ -227,4 +231,5 @@ class R21SecretScan:
             status=status,
             message=message,
             detail="\n".join(tree.lines + history.lines),
+            unevaluated_part=gap,
         )

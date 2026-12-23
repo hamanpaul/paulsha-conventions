@@ -234,6 +234,7 @@ def test_r19_recognises_direct_test_command(tmp_path, run):
         "time -p cat pytest",
         "env | grep pytest",
         "uv run ruff check pytest",
+        "uv run --with pytest ruff check .",
         "uvx --with pytest ruff check .",
         "uvx -w pytest ruff check .",
         "uv run --only-group pytest mkdocs build",
@@ -265,35 +266,14 @@ UNSUPPORTED_FORMS = [
     "uv run --frozen --extra dev python -m pytest",
     "uv run --with pytest-cov -- pytest",
     "uv run -m pytest",
-    "uv tool run pytest",
-    "uvx --from pytest pytest",
-    "poetry run pytest",
-    "poetry -C pkg run python -m unittest",
-    "pipenv run pytest",
-    "pdm run pytest",
-    "hatch -e test run pytest",
-    "tox -e py311 -- pytest tests",
-    "nox -s tests -- pytest",
-    "env -u DISPLAY FOO=1 pytest",
     'bash -c "pytest -q"',
     'bash -euo pipefail -c "cd pkg && .venv/bin/python -m pytest"',
     "sh -c 'uv run pytest'",
-    "time pytest",
-    "timeout -k 10 5m .venv/bin/python -m pytest",
-    "timeout --signal KILL 600 cargo test --workspace",
-    'xvfb-run -a -s "-screen 0 1024x768x24" pytest',
-    ".venv/bin/coverage run --source src -m pytest",
-    "uv run coverage run -m unittest discover",
-    # ``-p`` takes a value for uv, but not for coverage or time.
     "uv run -p python3.12 pytest",
-    "coverage run -p -m pytest",
-    "time -p pytest",
     "uv run --only-group test pytest -q",
     "uv run --env-file .env --with-requirements requirements-dev.txt pytest",
-    "coverage run --data-file .cov --omit setup.py -m pytest",
     "uv run \\\n  pytest",
     # A script handed to another program, or a wrapper outside the list that used to pass.
-    'docker exec app sh -c "pytest -q"',
     'docker compose exec -T app sh -c "cd /app; pytest -q; coverage xml"',
     'docker run img sh -c "cd /app && \\\n  pytest -q && \\\n  coverage xml"',
     'timeout 600 docker run img bash -c "make deps && make test && make lint"',
@@ -343,7 +323,7 @@ def test_r19_multi_line_install_adds_no_noise_next_to_real_tests(tmp_path):
     [("steps.cache.outputs.cache-hit != 'true'", True), ("github.event_name == 'push'", False)],
 )
 def test_r19_unsupported_form_keeps_the_condition_notice(tmp_path, condition, high_risk):
-    repo = make_workflow_repo(tmp_path, "timeout 900 cargo test")
+    repo = make_workflow_repo(tmp_path, "uv run pytest")
     path = repo / ".github" / "workflows" / "ci.yml"
     workflow = yaml.safe_load(path.read_text(encoding="utf-8"))
     steps = workflow["jobs"]["unit"]["steps"]

@@ -49,8 +49,8 @@ class R09CodeChangelogSync:
                     rule_id=self.rule_id,
                     status=Status.WARN,
                     message=(
-                        "PR context is present but its change set could not be computed "
-                        "(base commit unavailable, e.g. a shallow checkout) — not evaluated."
+                        "PR context is present but this checkout cannot show the PR's change "
+                        "set (shallow clone, missing base, or HEAD is not the PR) — not evaluated."
                     ),
                 )
             return not_evaluated(self.rule_id, "PR diff context")

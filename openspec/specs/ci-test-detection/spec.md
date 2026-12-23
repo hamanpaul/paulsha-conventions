@@ -31,10 +31,10 @@ MUST NOT 視為測試執行。
 - **THEN** R-19 回報 FAIL
 
 ### Requirement: 不支援的形式與沒有測試分開回報
-R-19 MUST 將「已知 launcher 包住可辨識的測試指令」回報為不支援的形式，而不是「沒有測試」或通過。
-訊息 MUST 列出 `<檔名>:<job>/<step>` 並說明未確認測試執行，步驟帶 `if` 條件時 MUST 一併說明。
-已知 launcher 是固定清單。清單外的程式只有在 `bash`／`sh -c` 腳本內含測試指令，或 1.0.19 以前會
-通過時，才回報為不支援的形式；其餘視為沒有測試指令。
+R-19 MUST 將 `uv run` 或 `bash`／`sh -c` 包住的可辨識測試指令回報為不支援的形式，而不是「沒有
+測試」或通過。訊息 MUST 列出 `<檔名>:<job>/<step>` 並說明未確認測試執行，步驟帶 `if` 條件時
+MUST 一併說明。1.0.19 以前會通過的引號內或續行寫法 SHALL 同樣回報為不支援的形式；其他 launcher
+視為沒有測試指令，有真實 repo 需要時才加入。
 
 #### Scenario: launcher 包住測試指令
 - **WHEN** workflow 唯一的測試步驟是 `uv run pytest`
@@ -45,8 +45,7 @@ R-19 MUST 將「已知 launcher 包住可辨識的測試指令」回報為不支
 - **THEN** R-19 回報 FAIL，訊息含同樣的位置與說明
 
 #### Scenario: launcher 執行的是其他程式
-- **WHEN** workflow 只有 `timeout 60 grep pytest build.log`、`uvx --with pytest ruff check .` 或
-  `uvx -w pytest ruff check .`
+- **WHEN** workflow 只有 `uv run --with pytest ruff check .` 或 `timeout 60 grep pytest build.log`
 - **THEN** R-19 回報 FAIL
 
 #### Scenario: 容器內的 shell 腳本
@@ -54,7 +53,7 @@ R-19 MUST 將「已知 launcher 包住可辨識的測試指令」回報為不支
 - **THEN** R-19 回報 WARN 與不支援的形式，而不是沒有測試
 
 #### Scenario: launcher 步驟可能被跳過
-- **WHEN** 步驟是 `timeout 900 cargo test`，且 `if` 條件引用同 job 快取步驟的輸出
+- **WHEN** 步驟是 `uv run pytest`，且 `if` 條件引用同 job 快取步驟的輸出
 - **THEN** R-19 回報 WARN，detail 同時說明不支援的形式與可被靜默跳過的高風險樣式
 
 #### Scenario: 另有可直接辨識的測試指令

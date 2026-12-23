@@ -8,6 +8,8 @@ log，且結果必須能追溯到被測 revision 與實際使用的 PR context�
 規則缺少必要的 PR context 或 diff 時 MUST 回報 `skip` 並說明缺少什麼、未評估，
 MUST NOT 回報 `pass`。報告 MUST 將這類結果計入 `skip (not evaluated)`，與豁免 label
 造成的 `skip (exempt)` 分開。已知但為空的值（例如空白 PR 內文）SHALL 照常評估。
+規則只有一部分需要該 context 時，SHALL 依已評估的部分判定，並 MUST 在報告的
+NOT evaluated 行列出 rule id 與未評估的部分；有 PR context 卻缺該部分時 MUST 至少為 WARN。
 
 #### Scenario: 裸跑
 - **WHEN** 執行 `python3 -m policy_check --repo .` 且沒有 provider event 或 PR 參數
@@ -19,7 +21,20 @@ MUST NOT 回報 `pass`。報告 MUST 將這類結果計入 `skip (not evaluated)
 
 #### Scenario: 有 PR context 但 diff 算不出來
 - **WHEN** PR base 已知，但 checkout 缺少計算 diff 所需的 commit
-- **THEN** R-09 與 R-18 回報 WARN 並說明未評估，不當成「沒有變動」
+- **THEN** R-09、R-18 與 R-22 回報 WARN 並說明未評估，不當成「沒有變動」
+
+#### Scenario: checkout 不是該 PR
+- **WHEN** event 的 PR head commit 不在 `HEAD` 的歷史中（例如 `pull_request_target`）
+- **THEN** R-09 與 R-18 回報 WARN，不以其他 commit 的 diff 判定
+
+#### Scenario: 裸跑時只能評估一部分
+- **WHEN** 裸跑且目前檔案沒有命中
+- **THEN** R-21 與 R-22 回報 pass，pass 計數註明只有部分評估，NOT evaluated 行列出
+  `R-21 (PR commit range)` 與 `R-22 (symbols removed by this change)`
+
+#### Scenario: PR 內文被 provider 截斷
+- **WHEN** GitLab 標示 MR description 已截斷，且可見部分沒有未勾選項目
+- **THEN** R-11 回報 WARN 並說明其餘未評估，不回報 pass
 
 ### Requirement: verdict 必須出現在 log
 完整報告 MUST 印到 stdout；存在 `GITHUB_STEP_SUMMARY` 時 SHALL 另外寫入同一份內容。

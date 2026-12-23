@@ -86,11 +86,23 @@ def _diff_range(base_ref: str | None, base_sha: str | None) -> str | None:
 
 
 def changes_known(
-    base_ref: str | None, repo_root: Path, base_sha: str | None = None
+    base_ref: str | None,
+    repo_root: Path,
+    base_sha: str | None = None,
+    head_sha: str | None = None,
 ) -> bool:
-    """diff 範圍是否真的算得出來；區分「沒有變動」與「不知道有沒有變動」。"""
+    """diff 範圍是否真的算得出來；區分「沒有變動」與「不知道有沒有變動」。
+
+    `head_sha` 不在 HEAD 的歷史裡時（例如 pull_request_target 預設 checkout base），
+    ``base...HEAD`` 是別的東西的 diff，同樣算不知道。
+    """
     rng = _diff_range(base_ref, base_sha)
     if rng is None:
+        return False
+    if head_sha and subprocess.run(
+        ["git", "-C", str(repo_root), "merge-base", "--is-ancestor", head_sha, "HEAD"],
+        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False,
+    ).returncode != 0:
         return False
     return subprocess.run(
         ["git", "-C", str(repo_root), "diff", "--quiet", rng],
@@ -126,7 +138,9 @@ def tested_revision(repo_root: Path) -> str:
     head = _git("rev-parse", "HEAD")
     if not head:
         return "unknown (not a git commit)"
-    return f"{head} + uncommitted changes" if _git("status", "--porcelain") else head
+    # reusable workflow 把引擎 checkout 在 .policy-engine，那不是被測 repo 的變更。
+    changes = _git("status", "--porcelain", "--", ".", ":(exclude).policy-engine")
+    return f"{head} + uncommitted changes" if changes else head
 
 
 def latest_tag(repo_root: Path) -> str | None:
@@ -153,7 +167,11 @@ def gitlab_pr_meta() -> dict:
     )
     return {
         "pr_title": _env("CI_MERGE_REQUEST_TITLE"),
-        "pr_body": os.environ.get("CI_MERGE_REQUEST_DESCRIPTION", ""),
+        # 變數不存在（舊版 GitLab）是「不知道」，存在但為空才是「內文為空」。
+        "pr_body": os.environ.get("CI_MERGE_REQUEST_DESCRIPTION"),
+        "pr_body_truncated": (
+            os.environ.get("CI_MERGE_REQUEST_DESCRIPTION_IS_TRUNCATED") == "true"
+        ),
         "pr_labels": labels,
         "pr_base_ref": _env("CI_MERGE_REQUEST_TARGET_BRANCH_NAME"),
         "pr_head_ref": _env("CI_MERGE_REQUEST_SOURCE_BRANCH_NAME"),

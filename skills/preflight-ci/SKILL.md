@@ -87,22 +87,35 @@ engine is a failure, never a substitute.
   conflict or contain a CI variable are an error; settle it with
   `--conventions-source` (installed distribution name, `owner/repo`, or https
   URL), which must be one of the declared sources.
-- **Not installed**: install that release bundle, or add `--fetch-engine` to allow
-  a verified checkout of the exact release tag. Nothing is fetched because a
+- **Not installed**: run the install command the error prints, or add
+  `--fetch-engine` to allow a verified checkout of the exact release tag. Nothing is fetched because a
   target repository merely declares a source; name it with `--conventions-source`.
 - **Offline**: `--fetch-engine --offline` uses only what an earlier
   `--fetch-engine` run cached and otherwise fails.
 
 ```bash
+PREFLIGHT=~/.agents/skills/preflight-ci/scripts/preflight.sh
+
 # another version for this run only
-preflight.sh --conventions-version X.Y.Z --pr-title "<title>" --pr-body-file <body.md>
+"$PREFLIGHT" --conventions-version X.Y.Z --pr-title "<title>" --pr-body-file <body.md>
 
 # a repository that has not adopted conventions: built-in minimal config, policy only
-preflight.sh --conventions-version X.Y.Z --policy-only --pr-title "<title>" --pr-body-file <body.md>
+"$PREFLIGHT" --conventions-version X.Y.Z --policy-only --pr-title "<title>" --pr-body-file <body.md>
 
 # the same, with rules and steps from a manifest kept outside the repository
-preflight.sh --conventions-version X.Y.Z --project-config <manifest.yml> \
+"$PREFLIGHT" --conventions-version X.Y.Z --project-config <manifest.yml> \
   --pr-title "<title>" --pr-body-file <body.md>
+```
+
+The external manifest needs the same required keys as `.project-policy.yml`; steps
+are optional with `--policy-only`:
+
+```yaml
+policy_profile: flat
+policy_version: X.Y.Z
+preflight:
+  steps:
+    - {name: tests, kind: tests, argv: ["python3", "-m", "pytest", "-q"]}
 ```
 
 In a repository without a manifest, R-08, R-13, and R-14 are reported as not

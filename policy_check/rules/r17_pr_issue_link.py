@@ -34,18 +34,26 @@ class R17PrIssueLink:
         if ctx.pr_body is None:
             return not_evaluated(self.rule_id, "PR context (body)")
 
-        if not self._issue_ref_pattern.search(ctx.pr_body):
-            return RuleResult(
-                rule_id=self.rule_id,
-                status=Status.PASS,
-                message="No issue reference in PR body; nothing to link.",
-            )
-
         if self._closing_pattern.search(ctx.pr_body):
             return RuleResult(
                 rule_id=self.rule_id,
                 status=Status.PASS,
                 message="PR body links an issue with a closing keyword.",
+            )
+
+        if ctx.pr_body_truncated:
+            return RuleResult(
+                rule_id=self.rule_id,
+                status=Status.WARN,
+                message="PR body was truncated by the provider; the rest was not evaluated.",
+                unevaluated_part="truncated PR body",
+            )
+
+        if not self._issue_ref_pattern.search(ctx.pr_body):
+            return RuleResult(
+                rule_id=self.rule_id,
+                status=Status.PASS,
+                message="No issue reference in PR body; nothing to link.",
             )
 
         return RuleResult(

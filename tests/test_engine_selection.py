@@ -440,6 +440,26 @@ def test_install_advice_keeps_the_launcher_that_gave_it(tmp_path, missing, activ
         assert command.endswith(f"&& {root}/bin/policy-runtime-bundle activate --version {active}")
 
 
+def test_install_advice_works_beside_a_foreign_skill_link(tmp_path):
+    root = tmp_path / "root"
+    fake_runtime(root, "9.8.0", UPSTREAM)
+    link = manager._default_skill_target()
+    link.parent.mkdir(parents=True)
+
+    link.symlink_to(root / "current" / "artifact" / "skills" / "preflight-ci")
+    assert "--skill-target" not in manager.missing_engine_message(OWN, "1.0.19", root)
+
+    link.unlink()
+    link.symlink_to(tmp_path / "some-checkout" / "skills" / "preflight-ci")
+    command = manager.missing_engine_message(OWN, "1.0.19", root).splitlines()[1]
+    own_target = f"--skill-target {root}/skills/preflight-ci"
+    assert command.count(own_target) == 2  # install.sh 與後續的 activate
+    # 建議的位置必須是 installer 真的會接受的。
+    manager._ensure_skill_target(root / "skills" / "preflight-ci", root)
+    with pytest.raises(manager.RuntimeBundleError, match="outside runtime root"):
+        manager._ensure_skill_target(link, root)
+
+
 @pytest.mark.skipif(not hasattr(os, "geteuid"), reason="needs POSIX ownership")
 def test_runtime_owned_by_someone_else_is_ignored(tmp_path, monkeypatch):
     runtime = fake_runtime(tmp_path / "opt" / "arc-conventions", "9.8.0", ARC)

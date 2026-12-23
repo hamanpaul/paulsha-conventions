@@ -79,7 +79,7 @@ This repository **dog-foods its own policy** (`profile: flat`; `policy_version` 
 | R-12 | branch source is correct | main source is not an allowed `feature/<slug>` / opt-in `fix/<slug>`, or a configured base lacks a matching `wt/<slug>/<subtask>` source | `policy-exempt:branch-name` |
 | R-13 | agent convention files exist | missing `CLAUDE.md` / `AGENTS.md` / `GEMINI.md` / `.github/copilot-instructions.md` | `policy-exempt:agent-files` |
 | R-14 | agent-files single-source integrity (config-gated) | `copy` (default): the four files' `policy_version` disagrees with `.project-policy.yml`; `symlink`: a mirror file is not a symlink / does not resolve to `CLAUDE.md` / the canonical file is itself a symlink | — |
-| R-15 | caller workflow pins by tag / SHA (this repo's policy-check dual-pinning path additionally requires a full 40-char SHA) | `uses:` points at a branch ref (`@main`, `@develop`) or has no ref | — |
+| R-15 | caller workflow pins by tag / SHA (this repo's policy-check dual-pinning path additionally requires a full 40-char SHA) | `uses:` points at a branch ref (`@main`, `@develop`) | — |
 | R-16 | CLI help in sync with docs | commands declared in `.project-policy.yml.cli` produce help output that differs from the marker block | `policy-exempt:cli-help` |
 | R-17 | PR ↔ issue link | PR body contains `#N` but not in closing-keyword form (`Closes` / `Fixes` / `Resolves #N`) (**WARN**, does not block merge; a reference-only PR needs no change and no label) | `policy-exempt:issue-link` |
 | R-18 | docs / README track code changes | code_paths changed but `README.md` / `docs/**` was not updated (**WARN**, does not block merge) | `policy-exempt:docs-sync` |
@@ -238,11 +238,11 @@ R-19 reads workflow `run` lines statically. **Recognising a command is not evide
 |---|---|---|
 | Direct test command | `pytest`, `python -m pytest`, `python -m unittest`, `npm test`, `go test`, `cargo test`, `make test`, `ctest` | PASS |
 | Path-qualified python / pytest | `.venv/bin/python -m pytest`, `.venv/bin/python3.11 -m unittest`, `"$VENV/bin/pytest"` | PASS |
-| Wrapped in a known launcher, or in a shell script passed to another program | `uv run pytest`, `bash -c "pytest"`, `coverage run -m pytest`, `docker run img sh -c "pytest"` | WARN: unsupported form, execution **not confirmed**; FAIL under `r19.strict` |
+| Wrapped in `uv run` or a shell script | `uv run pytest`, `bash -c "pytest"` | WARN: unsupported form, execution **not confirmed**; FAIL under `r19.strict` |
 | Install or mention only | `.venv/bin/pip install pytest`, `echo "run pytest"`, `grep pytest setup.cfg` | FAIL (a workflow whose only hit is a bare `pip install pytest` line or a comment stays WARN) |
 
-- Known launchers, a closed list: `uv`, `uvx`, `poetry`, `pipenv`, `pdm`, `hatch`, `tox`, `nox`, `env`, `bash`, `sh`, `time`, `timeout`, `xvfb-run`, `coverage`. If the workflow also has a directly recognised, unconditional test command, the unsupported form is not reported.
-- Not a shell parser. These count as no test command: a test command on the same line as `if …; then`, `python -m coverage`, interpreter options before `-m` (`python -u -m pytest`), a backslash path, an unquoted `${{ … }}` path, and `tox`, `nox`, `hatch test` or `docker run img pytest`, which do not name a command R-19 reads. Write the test command as its own command with a forward-slash path (`.venv/Scripts/python.exe -m pytest` works), and quote paths that contain `${{ … }}`.
+- Only `uv run`, `bash -c`, and `sh -c` are looked into. Other launchers (`poetry run`, `tox`, `timeout`, `coverage run`, `docker run img pytest`) count as no test command, as in 1.0.19; support is added when a real repository needs it. If the workflow also has a directly recognised, unconditional test command, the unsupported form is not reported.
+- Not a shell parser. These count as no test command: a test command on the same line as `if …; then`, `python -m coverage`, interpreter options before `-m` (`python -u -m pytest`), a backslash path, and an unquoted `${{ … }}` path. Write the test command as its own command with a forward-slash path (`.venv/Scripts/python.exe -m pytest` works), and quote paths that contain `${{ … }}`.
 - Changed after 1.0.19: a test command inside a quoted script (`bash -c "a && pytest && b"`), or on a continuation line of an unlisted wrapper, used to PASS and is now the unsupported WARN. A repository with `r19.strict: true` therefore sees FAIL until a directly recognised test command exists. A `pip install \` whose next line is `pytest` no longer counts as a test run.
 - Rust repositories: an opt-in cargo cache workflow is in [`examples/workflows/rust-tests.yml`](examples/workflows/rust-tests.yml), explained in [`docs/rust-ci-cache.md`](docs/rust-ci-cache.md) (zh-tw).
 
@@ -333,8 +333,9 @@ python3 -m policy_check --repo . --only R-01,R-02,R-03
 
 A bare run has no PR title, body, labels, or base, so the rules that need them
 (R-09, R-10, R-11, R-12, R-17, R-18) report `skip` and are counted under
-`skip (not evaluated)`, never under `pass`. A bare run therefore does not predict the
-CI verdict; use the preflight below for that. The report header names the tested
+`skip (not evaluated)`, never under `pass`. R-21, R-22, and R-24 still check the current
+files, and the report names the part of each that needs the PR's commits. A bare run
+therefore does not predict the CI verdict; use the preflight below for that. The report header names the tested
 revision and where the PR context and labels came from.
 
 #### 2. Local/offline preflight
@@ -405,7 +406,10 @@ repository decides, as before.
   distribution; other `*-conventions` projects are ignored. Another installed
   distribution is run through its own launcher; conflicting, unclear (such as an
   include path with a CI variable), or uninstalled sources are errors. A
-  declaration in the target repository never causes a download by itself.
+  declaration of another distribution never causes a download. One download needs no
+  option: `policy-preflight` run directly fetches its own distribution's full SHA when
+  the repository's policy-check workflow pins one. The skill and the deployed launcher
+  do not.
 - Every run prints one `selection:` line with the source, exact version, artifact
   (installed bundle, source checkout, cache, or pip), and why each was chosen.
 
@@ -423,7 +427,8 @@ policy-preflight --repo . --conventions-version X.Y.Z \
   --pr-title "fix: something" --pr-body-file /path/to/pr-body.md
 ```
 
-There R-08, R-13, and R-14 report "not evaluated"; all other rules apply as usual.
+The external manifest needs `policy_profile` and `policy_version` like any other.
+In both cases R-08, R-13, and R-14 report "not evaluated"; all other rules apply as usual.
 See [exact selection](docs/runtime-bundle-runbook.md#exact-selection) for the
 details.
 
@@ -475,6 +480,8 @@ must exist with a valid merge base; otherwise preflight stops instead of
 silently evaluating an empty changed-file set.
 Configuration/input errors exit 2, a failed gate exits 1, and only complete
 success exits 0.
+The deployed launcher is the exception: it exits 1 for engine selection errors too, so read
+its `ERROR:` line rather than the code.
 
 #### 3. Versioned runtime bundle
 
@@ -766,7 +773,7 @@ The license follows the repository owner's preference; see the `LICENSE` file at
 | R-12 | 分支來源正確 | main 來源不符預設 `feature/<slug>`／opt-in `fix/<slug>`；啟用前綴的 base 未搭配同 slug 的 `wt/<slug>/<subtask>` | `policy-exempt:branch-name` |
 | R-13 | Agent convention files 存在 | 缺 `CLAUDE.md` / `AGENTS.md` / `GEMINI.md` / `.github/copilot-instructions.md` | `policy-exempt:agent-files` |
 | R-14 | Agent files 單一真檔完整性（config-gated） | `copy`（預設）：四檔 `policy_version` 與 `.project-policy.yml` 不符；`symlink`：鏡像檔非 symlink／未 resolve 到 `CLAUDE.md`／canonical 自身為 symlink | — |
-| R-15 | Caller workflow 用 tag / SHA 鎖定（本 repo 的 policy-check dual-pinning path 另要求完整 40 字元 SHA） | `uses:` 指向 branch ref（`@main`、`@develop`）或無 ref | — |
+| R-15 | Caller workflow 用 tag / SHA 鎖定（本 repo 的 policy-check dual-pinning path 另要求完整 40 字元 SHA） | `uses:` 指向 branch ref（`@main`、`@develop`） | — |
 | R-16 | CLI help 與 docs 同步 | `.project-policy.yml.cli` 宣告項目，實跑 help 輸出與 marker 區塊不一致 | `policy-exempt:cli-help` |
 | R-17 | PR↔issue 連結 | PR body 出現 `#N` 但非 closing-keyword（`Closes`/`Fixes`/`Resolves #N`）形式（**WARN**，不擋 merge；只引用不關閉的 PR 不需改寫，也不需 label） | `policy-exempt:issue-link` |
 | R-18 | docs/README 對齊 code 變動 | code_paths 有變動但 `README.md` / `docs/**` 未同步（**WARN**，不擋 merge） | `policy-exempt:docs-sync` |
@@ -912,11 +919,11 @@ R-19 靜態讀取 workflow 的 `run` 行。**辨識到指令不代表測試執�
 |---|---|---|
 | 直接的測試指令 | `pytest`、`python -m pytest`、`python -m unittest`、`npm test`、`go test`、`cargo test`、`make test`、`ctest` | PASS |
 | 帶路徑的 python／pytest | `.venv/bin/python -m pytest`、`.venv/bin/python3.11 -m unittest`、`"$VENV/bin/pytest"` | PASS |
-| 包在已知 launcher，或交給其他程式的 shell 腳本內 | `uv run pytest`、`bash -c "pytest"`、`coverage run -m pytest`、`docker run img sh -c "pytest"` | WARN：不支援的形式，**未確認**測試執行；`r19.strict` 下 FAIL |
+| 包在 `uv run` 或 shell 腳本內 | `uv run pytest`、`bash -c "pytest"` | WARN：不支援的形式，**未確認**測試執行；`r19.strict` 下 FAIL |
 | 只有安裝或提到測試工具 | `.venv/bin/pip install pytest`、`echo "run pytest"`、`grep pytest setup.cfg` | FAIL（workflow 只命中裸 `pip install pytest` 行或註解時維持 WARN） |
 
-- 已知 launcher 是固定清單：`uv`、`uvx`、`poetry`、`pipenv`、`pdm`、`hatch`、`tox`、`nox`、`env`、`bash`、`sh`、`time`、`timeout`、`xvfb-run`、`coverage`。workflow 另有可直接辨識且不帶條件的測試指令時，不再回報不支援的形式。
-- 不是 shell parser，下列寫法視為沒有測試指令：與 `if …; then` 寫在同一行、`python -m coverage`、`-m` 前帶 interpreter 選項（`python -u -m pytest`）、反斜線路徑、未加引號的 `${{ … }}` 路徑，以及沒有寫出 R-19 可讀指令的 `tox`、`nox`、`hatch test`、`docker run img pytest`。請把測試指令寫成獨立指令並使用正斜線路徑（`.venv/Scripts/python.exe -m pytest` 可辨識），含 `${{ … }}` 的路徑請加引號。
+- 只會查看 `uv run`、`bash -c` 與 `sh -c` 的內容。其他 launcher（`poetry run`、`tox`、`timeout`、`coverage run`、`docker run img pytest`）與 1.0.19 相同，視為沒有測試指令；有真實 repo 需要時才加入。workflow 另有可直接辨識且不帶條件的測試指令時，不再回報不支援的形式。
+- 不是 shell parser，下列寫法視為沒有測試指令：與 `if …; then` 寫在同一行、`python -m coverage`、`-m` 前帶 interpreter 選項（`python -u -m pytest`）、反斜線路徑，以及未加引號的 `${{ … }}` 路徑。請把測試指令寫成獨立指令並使用正斜線路徑（`.venv/Scripts/python.exe -m pytest` 可辨識），含 `${{ … }}` 的路徑請加引號。
 - 1.0.19 之後的變更：引號內腳本的測試指令（`bash -c "a && pytest && b"`），或清單外包裝程式續行上的測試指令，原本 PASS，現在是不支援形式的 WARN；設定 `r19.strict: true` 的 repo 因此會 FAIL，直到有可直接辨識的測試指令。`pip install \` 續接下一行 `pytest` 不再算執行測試。
 - Rust repo：opt-in 的 cargo 快取範本在 [`examples/workflows/rust-tests.yml`](examples/workflows/rust-tests.yml)，說明見 [`docs/rust-ci-cache.md`](docs/rust-ci-cache.md)。
 
@@ -1024,8 +1031,9 @@ python3 -m policy_check --repo . --only R-01,R-02,R-03
 ```
 
 裸跑沒有 PR 標題、內文、labels 與 base，需要這些資訊的規則（R-09、R-10、R-11、R-12、
-R-17、R-18）回報 `skip`，計入 `skip (not evaluated)`，不會算進 `pass`。因此裸跑結果
-不能預測 CI verdict，要預測請用下方的 preflight。報告抬頭會列出被測 revision，以及
+R-17、R-18）回報 `skip`，計入 `skip (not evaluated)`，不會算進 `pass`。R-21、R-22、R-24
+仍會檢查目前的檔案，報告另列出各自需要 PR commits 才看得到的部分。因此裸跑結果不能
+預測 CI verdict，要預測請用下方的 preflight。報告抬頭會列出被測 revision，以及
 PR context 與 labels 的來源。
 
 #### 2. 本地／離線 Preflight
@@ -1090,7 +1098,9 @@ policy-preflight \
   （名稱為 `paulsha-conventions`、`arc-conventions` 或與已安裝的 distribution 同名）
   識別；其他 `*-conventions` 專案不列入。來源是另一個已安裝的 distribution 時，交由
   它自己的 launcher 執行；宣告互相衝突、無法判定（例如 include 路徑含 CI 變數）或未
-  安裝時報錯。目標 repo 的宣告本身不會觸發下載。
+  安裝時報錯。宣告另一個 distribution 不會觸發下載。唯一不需選項的下載：直接執行
+  `policy-preflight`，而 repo 的 policy-check workflow 以完整 SHA pin 住同一個
+  distribution 時，會取得該 SHA；skill 與已部署的 launcher 不會。
 - 每次執行印一行 `selection:`，列出來源、精確版本、artifact（installed bundle、
   source checkout、cache 或 pip）與各自的選擇依據。
 
@@ -1108,7 +1118,8 @@ policy-preflight --repo . --conventions-version X.Y.Z \
   --pr-title "fix: something" --pr-body-file /path/to/pr-body.md
 ```
 
-此時 R-08、R-13、R-14 回報 not evaluated，其餘規則照常判定。細節見
+外部 manifest 與一般 manifest 一樣必須有 `policy_profile` 與 `policy_version`。兩種
+情況下 R-08、R-13、R-14 都回報 not evaluated，其餘規則照常判定。細節見
 [exact selection](docs/runtime-bundle-runbook.md#exact-selection)。
 
 可連 GitHub 時，可直接讀取 PR metadata：
@@ -1154,7 +1165,8 @@ path，這個明確縮減可通過；沒有明確 test skip、只有 conditional
 `--policy-only` 會跳過所有 repo-owned steps，但仍執行 engine resolution 與 policy gate。參數／設定錯誤回 exit 2，
 effective head 必須等於目前 checkout branch，且 `origin/<base>` 必須存在並可建立
 merge base；否則會直接停止，不會用空 changed-files 集合繼續。
-任一 gate 失敗回 exit 1，全部通過才回 exit 0。
+任一 gate 失敗回 exit 1，全部通過才回 exit 0。例外：已部署的 launcher 在引擎
+選擇錯誤時也回 exit 1，請看它的 `ERROR:` 訊息，不要只看代碼。
 
 #### 3. 版本化 Runtime Bundle
 

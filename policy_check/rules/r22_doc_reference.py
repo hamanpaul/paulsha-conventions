@@ -55,7 +55,9 @@ class R22DocReference:
         doc_paths = configured_doc_paths(config)
         allow = (config.get("doc_reference") or {}).get("allow", [])
         head_files = _git_tracked(root)
-        base = _resolve_base(root, ctx.pr_base_ref)
+        base = _resolve_base(root, ctx.pr_base_ref, ctx.pr_base_sha)
+        # 沒有 base 就看不出這次刪了哪些 symbol，只剩路徑／連結的快照檢查。
+        gap = None if base else "symbols removed by this change"
         base_files = _git_tracked(root, base) if base else set()
 
         removed_ids: set = set()
@@ -107,5 +109,12 @@ class R22DocReference:
         if warns:
             return RuleResult(self.rule_id, Status.WARN,
                               f"docs contain {len(warns)} pre-existing dangling reference(s) (advisory).",
-                              detail="\n".join(warns[:20]))
+                              detail="\n".join(warns[:20]), unevaluated_part=gap)
+        if gap:
+            # PR 裡缺 base 是 checkout 的問題，會漏掉本該擋下的懸空引用，不能只當成通過。
+            return RuleResult(self.rule_id,
+                              Status.WARN if ctx.has_pr_context else Status.PASS,
+                              "No dangling path or link; references to symbols removed by this "
+                              "change were not evaluated (no base commit).",
+                              unevaluated_part=gap)
         return RuleResult(self.rule_id, Status.PASS, "No dangling doc references detected.")

@@ -21,6 +21,8 @@ class RuleResult:
     message: str
     detail: str = ""      # 供 report 展開（例 diff）
     exempt_label: Optional[str] = None
+    # 規則有評估、但缺 context 而沒看到的部分；報告會列出，不讓 PASS 看起來像全部看過。
+    unevaluated_part: Optional[str] = None
 
     @property
     def is_not_evaluated(self) -> bool:
@@ -57,6 +59,7 @@ class RuleContext:
     changed_files: list[str] = field(default_factory=list)
     latest_tag: Optional[str] = None
     provider: Optional[str] = None                 # "github" | "gitlab" | None
+    pr_body_truncated: bool = False                # provider 只給了內文的前段
     # False：base 未知或 diff 算不出來，此時 changed_files 的空值不代表「沒有變動」。
     changes_known: bool = True
     pr_head_sha: Optional[str] = None              # PR head commit（event 提供時）

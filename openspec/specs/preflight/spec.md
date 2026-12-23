@@ -120,8 +120,8 @@ checkout 的 `VERSION` MUST 等於 X.Y.Z；版本與 SHA 的對應 MUST 留存�
 版本而連網。
 
 使用者指定版本或傳入 `--fetch-engine` 時，resolver SHALL 依序採用已安裝的該版本、
-workflow pin 的 full SHA（僅在其 checkout 的 `VERSION` 等於所求版本時）、上述 tag
-checkout；workflow pin 無法解析或版本不符 MUST NOT 阻擋其餘途徑。多個程序同時建立同一
+workflow pin 的 full SHA（僅限直接執行 `policy-preflight`，且其 checkout 的 `VERSION`
+等於所求版本；skill 與 launcher 不採用）、上述 tag checkout；workflow pin 無法解析或版本不符 MUST NOT 阻擋其餘途徑。多個程序同時建立同一
 cache artifact 時，未搶先者 MUST 驗證並使用已存在的 artifact，不得因此失敗。
 
 #### Scenario: verified cache offline 通過
@@ -191,8 +191,8 @@ preflight SHALL 以下列順序決定版本：`--conventions-version`、manifest
 
 沒有宣告時 SHALL 使用執行中 distribution 並註明。兩個以上不同來源，或引用含 CI 變數
 而無法判定時，未指定 `--conventions-source` MUST 報錯並列出證據，不得擇一；指定值為
-宣告的來源之一時 SHALL 採用它，不在宣告之中時 MUST 報錯。目標 repo 的宣告本身
-MUST NOT 觸發 fetch 或執行該來源的程式碼。
+宣告的來源之一時 SHALL 採用它，不在宣告之中時 MUST 報錯。目標 repo 宣告執行中
+distribution 以外的來源時，宣告本身 MUST NOT 觸發 fetch 或執行該來源的程式碼。
 
 #### Scenario: 明確版本與 pin 不同
 - **WHEN** repo pin 為 Y，使用者傳入 `--conventions-version X`
@@ -257,7 +257,8 @@ engine identity；輸出 MUST NOT 包含 token、完整 GitHub metadata、matche
 selection，包含來源、精確版本、artifact 種類與兩者的選擇依據，且不含 credential。
 只有 engine、policy 與所有 selected repo-owned steps 全部通過時，最後一行才 SHALL
 為 `PREFLIGHT PASS`；以不同於 pin 的版本通過時 MUST 為
-`PREFLIGHT PASS (override: X; repo pins Y)`。
+`PREFLIGHT PASS (override: X; repo pins Y)`；pin 來自 `--project-config` 時 `repo pins`
+改為 `project config pins`。
 
 #### Scenario: 任一 gate failure
 - **WHEN** policy、validation 或 tests 任一 selected gate 非零或 timeout

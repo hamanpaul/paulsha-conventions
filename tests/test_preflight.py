@@ -1305,3 +1305,14 @@ def test_main_prints_pass_only_when_all_selected_gates_pass(
     )
     assert rc == 0
     assert capsys.readouterr().out.rstrip().endswith("PREFLIGHT PASS")
+
+
+def test_policy_diagnostic_names_the_rule_despite_a_stderr_warning():
+    result = subprocess.CompletedProcess(
+        ["policy_check"], 1,
+        stdout="## :x: R-10 — fail\nbad title\n",
+        stderr="cli.py:28: ConfigWarning: legacy alias\n  conf = cfg.load(repo_root)\n",
+    )
+    assert "R-10" in preflight._bounded_command_diagnostic(result)
+    result.stdout = ""
+    assert "ConfigWarning" in preflight._bounded_command_diagnostic(result)

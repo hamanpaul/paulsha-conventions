@@ -76,8 +76,8 @@ repo 不受檢，不代表 R-19 確認過測試有執行。
 同一個 commit、同一個 workflow run 重跑，避免把程式碼差異算進快取效果：
 
 1. 在 main 選定一個 commit，先記錄**沒有快取步驟**時的 run 作為基準
-2. 加入範本並合併到 main。確認 repo 沒有同前綴的舊快取，再觸發 run：這是**冷**快取，log 應為
-   `No cache found.`，post 步驟會寫入快取
+2. 先確認 repo 沒有同前綴的舊快取（有就刪除），再把範本合併到 main。合併觸發的那個 run 就是
+   **冷**快取：log 應為 `No cache found.`，post 步驟會寫入快取
 3. 對同一個 run 選 Re-run all jobs：這是**熱**快取，log 應為 `full match: true`，且仍看得到
    workspace crate 的 `Compiling`
 4. 以 API 取每個 attempt 的 job 分鐘數（`N` 為 attempt；冷是 1、熱是 2）與快取步驟秒數：

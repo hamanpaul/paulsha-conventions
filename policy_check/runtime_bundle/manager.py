@@ -1988,6 +1988,18 @@ def selection_line(
     )
 
 
+def _skill_target_option(root: Path) -> str:
+    """install.sh option needed when the default skill link belongs to something else.
+
+    The installer refuses to take over a link that another distribution or a source
+    checkout owns, so the default command would fail there.
+    """
+    default = _default_skill_target()
+    if not os.path.lexists(default) or default.resolve().is_relative_to(root.resolve()):
+        return ""
+    return f" --skill-target {shlex.quote(str(root / 'skills' / 'preflight-ci'))}"
+
+
 def missing_engine_message(
     source: EngineSource, version: str, root: Path, *, old_launcher: str | None = None
 ) -> str:
@@ -2001,11 +2013,12 @@ def missing_engine_message(
     tool = "policy-runtime-bundle"
     if python.is_file():
         tool = f"{shlex.quote(str(python))} -I -B -m policy_check.runtime_bundle.cli"
+    skill_target = _skill_target_option(root)
     steps = [
         f"{tool} extract "
         f"--archive {archive} --sha256 \"$(cut -d' ' -f1 {archive}.sha256)\" "
         "--output-dir .",
-        f"./{bundle}/install.sh --root {shlex.quote(str(root))}",
+        f"./{bundle}/install.sh --root {shlex.quote(str(root))}{skill_target}",
     ]
     if (
         not supports_external_selection(version)
@@ -2015,7 +2028,7 @@ def missing_engine_message(
         # Installing activates, and that release's launcher would reject these options.
         steps.append(
             f"{shlex.quote(str(root / 'bin' / 'policy-runtime-bundle'))} "
-            f"activate --version {active}"
+            f"activate --version {active}{skill_target}"
         )
     if old_launcher is None:
         alternative = (
@@ -2056,6 +2069,8 @@ def missing_source_message(choice: SourceChoice, own: EngineSource, root: Path) 
         + " (a directory inside a git work tree does not count). "
         + f"The running distribution is {own.label()} and is not used instead. "
         + remedy
+        + f". If {_default_skill_target()} already belongs to another installation, give "
+        "its install.sh a --skill-target of its own"
     )
 
 

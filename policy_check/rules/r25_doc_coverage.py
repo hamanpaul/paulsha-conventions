@@ -110,7 +110,7 @@ class R25DocCoverage:
                                   f"doc_coverage extractor failed: {exc}")
             facts_to_check = head_file_facts | cli_facts
         else:  # changed
-            base = resolve_base(root, ctx.pr_base_ref)
+            base = resolve_base(root, ctx.pr_base_ref, ctx.pr_base_sha)
             if not base:
                 return RuleResult(
                     self.rule_id, Status.WARN,

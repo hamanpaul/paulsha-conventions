@@ -46,15 +46,19 @@ def render(
     passes = [r for r in results if r.status == Status.PASS]
     warns = [r for r in results if r.status == Status.WARN]
 
-    lines.append(f"- pass: {len(passes)}")
+    partial = [r for r in results if r.unevaluated_part]
+    partial_passes = sum(r.status == Status.PASS for r in partial)
+    note = f" ({partial_passes} only partly evaluated)" if partial_passes else ""
+    lines.append(f"- pass: {len(passes)}{note}")
     lines.append(f"- fail: {len(fails)}")
     lines.append(f"- warn: {len(warns)}")
     lines.append(f"- skip (exempt): {len(skips)}")
     lines.append(f"- skip (not evaluated): {len(unevaluated)}\n")
-    if unevaluated:
-        rule_ids = ", ".join(sorted(r.rule_id for r in unevaluated))
+    if unevaluated or partial:
+        gaps = sorted(r.rule_id for r in unevaluated)
+        gaps += sorted(f"{r.rule_id} ({r.unevaluated_part})" for r in partial)
         lines.append(
-            f"> NOT evaluated: {rule_ids}. Required context was absent (see each rule), so this "
+            f"> NOT evaluated: {', '.join(gaps)}. Required context was absent (see each rule), so this "
             "result does not predict the CI verdict; run `policy-preflight` to evaluate PR rules "
             "locally.\n"
         )

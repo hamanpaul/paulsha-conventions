@@ -35,6 +35,14 @@ class R11PrBodyChecklist:
                 detail=preview,
             )
 
+        if ctx.pr_body_truncated:
+            return RuleResult(
+                rule_id=self.rule_id,
+                status=Status.WARN,
+                message="PR body was truncated by the provider; the rest was not evaluated.",
+                unevaluated_part="truncated PR body",
+            )
+
         return RuleResult(
             rule_id=self.rule_id,
             status=Status.PASS,

@@ -34,7 +34,12 @@ class R24MocAlignment:
         changed = set(ctx.changed_files or [])
         static = moc.get("static")
         triggers = [t for t in (moc.get("triggers") or []) if isinstance(t, str)]
-        if isinstance(static, str) and static and triggers and changed:
+        gap = None
+        if isinstance(static, str) and static and triggers and not ctx.changes_known:
+            gap = "static MOC freshness"
+            if ctx.has_pr_context:
+                warns.append("無法計算本次變更（checkout 缺 base commit），static MOC 鮮度未評估")
+        elif isinstance(static, str) and static and triggers and changed:
             hit = sorted(f for f in changed if any(fnmatch(f, g) for g in triggers))
             if hit and static not in changed:
                 warns.append(
@@ -58,7 +63,7 @@ class R24MocAlignment:
                     text = (root / map_rel).read_text(encoding="utf-8", errors="replace")
                 except OSError:
                     text = ""
-                base = resolve_base(root, ctx.pr_base_ref)
+                base = resolve_base(root, ctx.pr_base_ref, ctx.pr_base_sha)
                 base_files = git_tracked(root, base) if base else set()
                 for token, cands in self._map_refs(map_rel, text, prefixes):
                     if any(c in head_files for c in cands):
@@ -78,7 +83,9 @@ class R24MocAlignment:
                 for name in coverage.openspec_change_orphans(head_files, linked):
                     warns.append(f"孤兒：openspec change '{name}' 未被 {map_rel} 連結")
 
-        return self._verdict(fails, warns)
+        result = self._verdict(fails, warns)
+        result.unevaluated_part = gap
+        return result
 
     @staticmethod
     def _map_refs(map_rel: str, text: str, prefixes: tuple[str, ...]):
