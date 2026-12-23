@@ -72,7 +72,8 @@ def test_clean_repository_exits_zero_and_lists_every_surface(audit):
     assert "| file contents and names | scanned |" in out
     assert "| commit and tag metadata | scanned |" in out
     assert "NOT scanned | not requested; pass --github" in out
-    assert "edit histories" in out
+    for uncovered in ("edit histories", "PR head branches", "job names", "Git LFS objects"):
+        assert uncovered in out
 
 
 def test_unmerged_branch_and_deleted_file_are_found(repo, audit):

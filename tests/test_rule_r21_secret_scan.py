@@ -2,6 +2,8 @@ from __future__ import annotations
 
 from pathlib import Path
 
+import pytest
+
 from policy_check import config as cfg
 from policy_check.rules import registry
 from policy_check.rules.base import RuleContext, Status
@@ -253,3 +255,32 @@ def test_repo_public_names_cannot_suppress_credentials(tmp_path):
     result = get_rule().check(make_ctx(tmp_path, repo_visibility="public"))
     assert result.status == Status.FAIL
     assert "credential:1" in result.message
+
+
+@pytest.mark.parametrize("secret, detector", [
+    ("AKIA1234567890ABCDEF", "credential"), ("ghp_" + "A1" * 18, "credential"),
+    ("BGW720", "marker"), ("某廠", "marker"), ("2024某廠5G", "marker"),
+], ids=["aws", "github", "ascii-marker", "cjk-marker", "cjk-marker-in-ascii"])
+def test_r21_finds_a_token_written_next_to_chinese_text(tmp_path, secret, detector):
+    (tmp_path / ".paul-project.yml").write_text(
+        "policy_profile: flat\npolicy_version: 1.0.3\ntier: shareable\n"
+        "secret_scan:\n  markers: ['某廠']\n  allow: [.paul-project.yml]\n", encoding="utf-8"
+    )
+    (tmp_path / "a.md").write_text(f"請登入{secret}主機後再執行。\n", encoding="utf-8")
+    _git_init(tmp_path)
+    result = get_rule().check(make_ctx(tmp_path))
+    assert result.status == Status.FAIL
+    assert result.detail == f"a.md:1 {detector}"
+
+
+@pytest.mark.parametrize("text", [
+    "xAKIA1234567890ABCDEF", "AKIA1234567890ABCDEF0", "_AKIA1234567890ABCDEF",
+    "BGW7200", "myBGW720", "BGW720_x",
+])
+def test_r21_still_ignores_a_token_inside_a_longer_ascii_word(tmp_path, text):
+    (tmp_path / ".paul-project.yml").write_text(
+        "policy_profile: flat\npolicy_version: 1.0.3\ntier: shareable\n", encoding="utf-8"
+    )
+    (tmp_path / "a.md").write_text(f"{text}\n", encoding="utf-8")
+    _git_init(tmp_path)
+    assert get_rule().check(make_ctx(tmp_path)).status == Status.PASS

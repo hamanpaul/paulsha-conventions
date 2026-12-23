@@ -42,6 +42,11 @@ def _write(repo: Path, files: dict[str, str]) -> Path:
     return repo
 
 
+def _declared(repo: Path, **options) -> dict[str, list[str]]:
+    found = manager.declared_sources(repo, **options)
+    return {source.label(): places for source, places in found.items()}
+
+
 # --- detection -----------------------------------------------------------------------
 
 
@@ -116,7 +121,22 @@ def _write(repo: Path, files: dict[str, str]) -> Path:
         ),
         (
             {".gitlab-ci.yml": "include: 'https://gitlab.example.com/g/h/arc-conventions/-/raw/v1/gate.yml'\n"},
-            {"g/h/arc-conventions": [".gitlab-ci.yml:1 include remote"]},
+            {"https://gitlab.example.com/g/h/arc-conventions": [".gitlab-ci.yml:1 include remote"]},
+        ),
+        (
+            {".gitlab-ci.yml": "include:\n- remote: https://u:secret@Raw.GitHubusercontent.com/g/arc-conventions/v1/a.yml\n"},
+            {"https://github.com/g/arc-conventions": [".gitlab-ci.yml:2 include remote"]},
+        ),
+        (
+            {
+                ".gitlab-ci.yml": "include:\n- project: g/arc-conventions\n"
+                "- component: a.example:8443/g/arc-conventions/x@1\n- component: b.example/g/arc-conventions/x@1\n"
+            },
+            {
+                "g/arc-conventions": [".gitlab-ci.yml:2 include project"],
+                "https://a.example:8443/g/arc-conventions": [".gitlab-ci.yml:3 include component"],
+                "https://b.example/g/arc-conventions": [".gitlab-ci.yml:4 include component"],
+            },
         ),
         (
             {".gitlab-ci.yml": "include:\n- project: $GROUP/arc-conventions\n"},
@@ -126,12 +146,12 @@ def _write(repo: Path, files: dict[str, str]) -> Path:
 )
 def test_declared_sources(tmp_path, files, expected):
     repo = _write(tmp_path, files)
-    assert manager.declared_sources(repo) == expected
+    assert _declared(repo) == expected
     # The YAML reading agrees, so it adds nothing here.
     manifest = config.config_path(repo)
     loaded = yaml.safe_load(manifest.read_text()) if manifest.is_file() else {}
     parsed = list(preflight._parsed_references(repo, loaded, manifest.name))
-    assert manager.declared_sources(repo, parsed=parsed) == expected
+    assert _declared(repo, parsed=parsed) == expected
 
 
 @pytest.mark.parametrize(
@@ -151,6 +171,16 @@ def test_declared_sources(tmp_path, files, expected):
             },
             {"g/arc-conventions": [".gitlab-ci.yml:5 include project"]},
         ),
+        # Merge keys, where the mapping's own value and the earlier merge win.
+        (
+            {
+                ".gitlab-ci.yml": ".a: &a\n  project: g/arc-conventions\n.b: &b {project: g/lint, ref: v1}\n"
+                "include:\n- <<: *a\n  file: gate.yml\n- <<: [*a, *b]\n- {<<: *a, project: g/lint}\n"
+            },
+            {"g/arc-conventions": [".gitlab-ci.yml:2 include project"]},
+        ),
+        # No loader accepts these two; reading them must still end.
+        ({".gitlab-ci.yml": "include:\n- &a {<<: *a, file: x}\n- <<: text\n"}, {}),
         # A child pipeline's include does not select this repository's engine.
         ({".gitlab-ci.yml": "x:\n  trigger:\n    include:\n      - project: g/arc-conventions\n"}, {}),
         ({".gitlab-ci.yml": "include: [\n", ".github/workflows/a.yml": "reusable-policy-check: {\n"}, {}),
@@ -160,7 +190,7 @@ def test_yaml_shows_references_the_lines_hide(tmp_path, files, expected):
     repo = _write(tmp_path, files)
     assert manager.declared_sources(repo) == {}
     parsed = preflight._parsed_references(repo, None, "")
-    assert manager.declared_sources(repo, parsed=parsed) == expected
+    assert _declared(repo, parsed=parsed) == expected
 
 
 def test_malformed_engine_repo_is_an_error_not_an_absent_declaration(tmp_path):
@@ -248,10 +278,26 @@ def test_reference_with_a_ci_variable_is_asked_about_not_ignored(tmp_path):
 
 
 def test_same_path_on_another_host_is_another_source(tmp_path):
-    choice = manager.resolve_source(
-        tmp_path, f"https://gitlab.example.com/{OWN.repo}", OWN, tmp_path / "root"
-    )
-    assert not choice.own
+    def resolve(requested=None):
+        return manager.resolve_source(tmp_path, requested, OWN, tmp_path / "root")
+
+    elsewhere = f"https://gitlab.example.com/{OWN.repo}"
+    assert not resolve(elsewhere).own
+
+    ci = f"include:\n- project: {OWN.repo}\n- component: gitlab.example.com/{OWN.repo}/gate@1\n"
+    _write(tmp_path, {".gitlab-ci.yml": ci})
+    declared = resolve()
+    assert (declared.own, declared.source.url) == (False, elsewhere)
+    with pytest.raises(manager.RuntimeBundleError) as error:
+        raise manager.RuntimeBundleError(manager.missing_source_message(declared, OWN, tmp_path))
+    assert f"name that one without a host: --conventions-source {OWN.repo}" in str(error.value)
+    assert resolve(OWN.repo).own  # a mirror, on the user's word
+    plain = manager.EngineSource(OWN.repo, elsewhere.replace("https:", "http:"))
+    assert manager.resolve_source(tmp_path, None, plain, tmp_path / "root").own  # same host
+
+    _write(tmp_path, {".gitlab-ci.yml": ci + f"- component: github.com/{OWN.repo}/gate@1\n"})
+    with pytest.raises(manager.RuntimeBundleError, match="more than one conventions source"):
+        resolve()
 
 
 @pytest.mark.parametrize(
@@ -535,10 +581,12 @@ def test_available_versions_are_listed_in_version_order(tmp_path, monkeypatch):
         (tmp_path / "releases" / version).mkdir(parents=True)
         (tmp_path / "releases" / version / "VERIFIED").touch()
     (tmp_path / "releases" / "9.9.9").mkdir()  # never verified
-    monkeypatch.setattr(preflight, "_installed_version", lambda: "9.8.1.post3")
-    assert preflight._available_versions(None, tmp_path) == [
-        "9.8.0", "9.8.0-fix.2", "9.8.1-fix.3", "9.10.0",
-    ]
+    for release in (True, False):
+        engine = preflight.InstalledEngine("9.8.1.post3", "x", release=release)
+        monkeypatch.setattr(preflight, "_installed_engine", lambda engine=engine: engine)
+        assert preflight._available_versions(None, tmp_path) == [
+            "9.8.0", "9.8.0-fix.2", *(["9.8.1-fix.3"] if release else []), "9.10.0",
+        ]
 
 
 def test_every_preflight_option_is_forwarded_or_owned_by_a_launcher():
@@ -690,7 +738,9 @@ def test_installed_engine_must_belong_to_this_distribution(tmp_path, monkeypatch
             data.read_text(encoding="utf-8").replace(ident.identity().engine_repo, installed_repo),
             encoding="utf-8",
         )
-    monkeypatch.setattr(preflight, "_installed_version", lambda: "9.8.1")
+    metadata = package.parent / "policy_check-9.8.1.dist-info" / "METADATA"
+    metadata.parent.mkdir()
+    metadata.write_text("Metadata-Version: 2.1\nName: policy-check\nVersion: 9.8.1\n")
     real = preflight._run_command
 
     def isolated(argv, **options):
@@ -699,6 +749,9 @@ def test_installed_engine_must_belong_to_this_distribution(tmp_path, monkeypatch
         return real([*argv[:-1], code], **options)
 
     monkeypatch.setattr(preflight, "_run_command", isolated)
-    version, found = preflight._installed_engine()
-    assert version == ("9.8.1" if usable else None)
-    assert found == ("9.8.1" if usable else f"9.8.1 from {installed_repo}")
+    installed = preflight._installed_engine()
+    assert installed.version == ("9.8.1" if usable else None)
+    assert installed.description == ("9.8.1" if usable else f"9.8.1 from {installed_repo}")
+    (package / "identity.py").write_text("raise RuntimeError\n")
+    broken = preflight._installed_engine()
+    assert (broken.version, broken.description) == (None, "9.8.1 (unreadable)")

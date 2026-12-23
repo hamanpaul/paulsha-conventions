@@ -35,6 +35,7 @@ _MANIFEST_NAMES = (".project-policy.yml", ".paul-project.yml")
 _DELEGATED_ENV = "PSC_PREFLIGHT_DELEGATED"
 # owner/repo, or a GitLab project path with any number of nested groups.
 _REPO_PATH = r"[A-Za-z0-9_][A-Za-z0-9_.-]*(?:/[A-Za-z0-9_][A-Za-z0-9_.-]*)+"
+_HOST = r"[A-Za-z0-9.-]+(?::\d+)?"
 # A GitLab include names a project, not an engine, and unrelated projects may be
 # called "*-conventions" too. Only these names, the running distribution's and
 # installed ones are taken for an engine.
@@ -1418,8 +1419,8 @@ def same_repository(first: str, second: str) -> bool:
 class EngineSource:
     """A conventions distribution, by its engine repository.
 
-    `url` stays None while only a repository path is known: a declaration in
-    the target repository names a project, not the host that serves it.
+    `url` stays None while only a repository path is known: most declarations in
+    a target repository name a project, not the host that serves it.
     """
 
     repo: str
@@ -1430,7 +1431,8 @@ class EngineSource:
         return same_repository(self.repo, other.repo) and (
             self.url is None
             or other.url is None
-            or self.url.lower() == other.url.lower()
+            # The same host serves the same repository over http and https.
+            or self.url.lower().partition("://")[2] == other.url.lower().partition("://")[2]
         )
 
     def label(self) -> str:
@@ -1767,25 +1769,30 @@ def _scan_references(repo: Path, project_config: Path | None) -> Iterator[Refere
             yield place, "include remote", url
 
 
-def _engine_repository(kind: str, value: str, names: Collection[str]) -> str | None:
-    """Repository path of the engine a reference names, None if it names no engine.
+def _declared_source(kind: str, value: str, names: Collection[str]) -> EngineSource | None:
+    """The engine a reference names, None if it names no engine.
 
-    A CI variable is left in the path, which then is no valid repository path.
+    A CI variable is left in the path, which then is no valid repository path. A
+    host is kept only if the reference spells it out.
     """
     if kind == "conventions_engine.repo":
-        return value
+        return EngineSource(value)
     if kind == "uses":
         match = re.match(
             rf"({_REPO_PATH})/\.github/workflows/reusable-policy-check\.ya?ml@", value
         )
-        return match.group(1) if match else None
-    path = value.strip("/")
+        return EngineSource(match.group(1)) if match else None
+    host, path = "", value.strip("/")
     if kind != "include project":
-        path = path.split("://", 1)[-1].partition("/")[2]  # what follows the host
+        host, _, path = path.split("://", 1)[-1].partition("/")
+        host = host.rpartition("@")[2].lower()
+        host = "github.com" if host == "raw.githubusercontent.com" else host
     segments = path.split("/")
     for end, segment in enumerate(segments[1:], start=2):
         if segment.lower() in names and (kind != "include project" or end == len(segments)):
-            return "/".join(segments[:end])
+            repo = "/".join(segments[:end])
+            literal = re.fullmatch(_HOST, host) is not None
+            return EngineSource(repo, f"https://{host}/{repo}" if literal else None)
     return None
 
 
@@ -1794,24 +1801,31 @@ def declared_sources(
     project_config: Path | None = None,
     parsed: Iterable[Reference] = (),
     names: Collection[str] = _ENGINE_NAMES,
-) -> dict[str, list[str]]:
+) -> dict[EngineSource, list[str]]:
     """Engine repositories the target already refers to, each with its evidence.
 
     `parsed` holds references found by a YAML parser, which also sees what
     quoting, anchors or folding hide from the line-based reading here.
     """
-    found: dict[str, list[str]] = {}
+    found: dict[EngineSource, list[str]] = {}
 
     def record(reference: Reference, *, repeat: bool) -> None:
         place, kind, value = reference
-        source = _engine_repository(kind, value, names)
+        source = _declared_source(kind, value, names)
         if source is None:
             return
-        if kind == "conventions_engine.repo" and re.fullmatch(_REPO_PATH, source) is None:
+        if kind == "conventions_engine.repo" and re.fullmatch(_REPO_PATH, value) is None:
             raise RuntimeBundleError(
                 f"{place} {kind} is not an engine repository path (owner/repo)"
             )
-        spelling = next((known for known in found if same_repository(known, source)), source)
+        spelling = next(
+            (
+                known
+                for known in found
+                if known.same_as(source) and (known.url is None) == (source.url is None)
+            ),
+            source,
+        )
         evidence = f"{place} {kind}"
         if spelling not in found or (repeat and evidence not in found[spelling]):
             found.setdefault(spelling, []).append(evidence)
@@ -1839,7 +1853,7 @@ def _requested_source(
         path = parts.path.strip("/").removesuffix(".git")
         if (
             parts.scheme != "https"
-            or re.fullmatch(r"[A-Za-z0-9.-]+(?::\d+)?", parts.netloc) is None
+            or re.fullmatch(_HOST, parts.netloc) is None
             or parts.query
             or parts.fragment
             or re.fullmatch(_REPO_PATH, path) is None
@@ -1864,11 +1878,14 @@ def _requested_source(
     return matches.pop()
 
 
-def _may_name(declared: str, repo: str) -> bool:
-    """Whether a declared path can mean `repo`; with a CI variable in it only the name counts."""
-    if re.fullmatch(_REPO_PATH, declared) is None:
-        return same_repository(declared.rsplit("/", 1)[-1], repo.rsplit("/", 1)[-1])
-    return same_repository(declared, repo)
+def _may_name(declared: EngineSource, source: EngineSource) -> bool:
+    """Whether a declaration can mean `source`; with a CI variable in its path only
+    the name counts."""
+    if re.fullmatch(_REPO_PATH, declared.repo) is None:
+        return same_repository(
+            declared.repo.rsplit("/", 1)[-1], source.repo.rsplit("/", 1)[-1]
+        )
+    return declared.same_as(source)
 
 
 def resolve_source(
@@ -1886,12 +1903,14 @@ def resolve_source(
     }
     declared = declared_sources(repo, project_config, parsed, names)
 
-    def evidence(values: Iterable[str]) -> str:
-        return "; ".join(f"{value} ({', '.join(declared[value])})" for value in values)
+    def evidence(values: Iterable[EngineSource]) -> str:
+        return "; ".join(
+            f"{value.label()} ({', '.join(declared[value])})" for value in values
+        )
 
     if requested is not None:
         source = _requested_source(requested, own, installed)
-        others = [value for value in declared if not _may_name(value, source.repo)]
+        others = [value for value in declared if not _may_name(value, source)]
         if declared and len(others) == len(declared):
             raise RuntimeBundleError(
                 f"--conventions-source {source.label()} contradicts the target "
@@ -1901,19 +1920,19 @@ def resolve_source(
         if others:
             basis += f"; the repository also refers to {evidence(others)}"
     elif declared:
-        exact = [value for value in declared if re.fullmatch(_REPO_PATH, value)]
+        exact = [value for value in declared if re.fullmatch(_REPO_PATH, value.repo)]
         if not exact:
             raise RuntimeBundleError(
                 "cannot tell which conventions source the target repository refers to: "
                 f"{evidence(declared)}; name it with --conventions-source"
             )
-        if any(not _may_name(value, exact[0]) for value in declared):
+        source = next((value for value in exact if value.url), exact[0])
+        if any(not _may_name(value, source) for value in declared):
             raise RuntimeBundleError(
                 "target repository declares more than one conventions source: "
                 f"{evidence(declared)}; make the declarations agree, or choose one of "
                 "them for this run with --conventions-source"
             )
-        source = EngineSource(exact[0])
         basis = ", ".join(place for places in declared.values() for place in places)
     else:
         source = own
@@ -2065,8 +2084,13 @@ def missing_source_message(choice: SourceChoice, own: EngineSource, root: Path) 
         remedy = (
             "Install its runtime bundle. A declaration in the target repository "
             "never authorises fetching code; to run it from source, name it "
-            "yourself: --conventions-source https://<host>/"
-            f"{source.repo} --fetch-engine"
+            f"yourself: --conventions-source {source.url or f'https://<host>/{source.repo}'} "
+            "--fetch-engine"
+        )
+    if same_repository(source.repo, own.repo):
+        remedy += (
+            ". If it mirrors the running distribution, name that one without a host: "
+            f"--conventions-source {own.repo}"
         )
     return (
         f"no installed runtime of conventions source {source.label()} "

@@ -2,16 +2,20 @@
 from __future__ import annotations
 
 import json
+import os
 import re
 import shlex
 import shutil
 import subprocess
+import venv
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import pytest
+import yaml
 
 from policy_check import preflight
+from policy_check.runtime_bundle import manager
 
 from tests.runtime_fixtures import (
     ARC,
@@ -257,8 +261,9 @@ def test_unrelated_text_does_not_change_the_source(deployed, name, manifest, fil
         ("remote", "include: https://gitlab.example.com/{}/-/raw/v9.8.0/gate.yml\n", "1 include remote"),
         # Only the YAML parser of the release sees this one, so it does the handing over.
         ("anchor", ".gate: &gate\n  project: {}\ninclude: *gate\n", "2 include project"),
+        ("merge", ".gate: &gate\n  project: {}\ninclude:\n- <<: *gate\n  file: a.yml\n", "2 include project"),
     ],
-    ids=["quoted", "component", "remote", "anchor"],
+    ids=["quoted", "component", "remote", "anchor", "merge"],
 )
 def test_every_way_to_include_the_other_distribution_reaches_it(deployed, name, ci, place):
     work, root = deployed
@@ -268,6 +273,31 @@ def test_every_way_to_include_the_other_distribution_reaches_it(deployed, name, 
     for result in (work.launcher(root, repo, "--policy-only"), work.cli(repo, "--policy-only")):
         assert result.returncode == 0, result.stdout + result.stderr
         assert f"source={ARC_URL} (.gitlab-ci.yml:{place})" in _selection(result)
+
+
+@pytest.mark.parametrize(
+    ("url", "ci"),
+    [
+        (f"https://gitlab.corp.example/{UPSTREAM['engine_repo']}", "remote: {}/-/raw/v9.8.0/gate.yml"),
+        (f"https://gitlab.other.example/{ARC['engine_repo']}", "component: {}/gate@9.8.0"),
+    ],
+    ids=["remote", "component"],
+)
+def test_same_path_on_another_host_is_not_judged_by_an_installed_engine(deployed, url, ci):
+    work, root = deployed
+    reference = ci.format(url if ci.startswith("remote") else url.removeprefix("https://"))
+    repo = work.target(
+        f"host-{ci[:6]}", "9.8.0", files={".gitlab-ci.yml": f"include:\n- {reference}\n"}
+    )
+    for result in (work.launcher(root, repo, "--policy-only"), work.cli(repo, "--policy-only")):
+        assert result.returncode != 0
+        assert f"no installed runtime of conventions source {url} " in result.stderr
+        assert "PASS" not in result.stdout
+    # The user can still say that it is a mirror of an installed distribution.
+    path = url.split("/", 3)[3]
+    named = work.launcher(root, repo, "--policy-only", "--conventions-source", path)
+    assert named.returncode == 0, named.stdout + named.stderr
+    assert f"/{path} (--conventions-source)" in _selection(named)
 
 
 def test_folded_workflow_reference_to_another_engine_stops_the_run(deployed):
@@ -736,6 +766,68 @@ def test_explicit_choice_prefers_an_installed_release_over_the_workflow_pin(work
     assert f"artifact=cache@{commits['9.8.0']}" in _selection(result)
 
 
+def _interpreter(work, version: str, origin: dict | None) -> list[str]:
+    """policy-preflight in a venv as pip leaves it. `origin` is the PEP 610 dir_info of
+    an install from the engine checkout; None is an install from a wheel."""
+    environment = work.base / "interpreter"
+    venv.EnvBuilder(with_pip=False, symlinks=True).create(environment)
+    site = manager._venv_site_packages(environment)
+    shutil.copytree(Path(yaml.__file__).parent, site / "yaml")
+    checkout = work.base / "engines/github.com" / UPSTREAM["engine_repo"]
+    if origin and origin.get("editable"):
+        (site / "engine.pth").write_text(f"{checkout}\n")
+    else:
+        shutil.copytree(checkout / "policy_check", site / "policy_check")
+    preflight._write_engine_metadata(site, version)
+    if origin is not None:
+        (site / f"policy_check-{version}.dist-info" / "direct_url.json").write_text(
+            json.dumps({"url": f"file://{checkout}", "dir_info": origin})
+        )
+    return [str(manager._venv_python(environment)), "-P", "-m", "policy_check.preflight"]
+
+
+@pytest.mark.parametrize(
+    ("origin", "kind"), [({"editable": True}, "editable"), ({}, "local-directory")]
+)
+def test_an_install_from_a_directory_is_not_a_release(work, origin, kind):
+    commits = work.engine_remote("9.8.0")
+    command = _interpreter(work, "9.8.0", origin)
+    label = f"policy-check==9.8.0 ({kind} install, not a release)"
+    pip = work.target("pip", "9.8.0")
+    pinned = _workflow_target(work, "workflow", "9.8.0", commits["9.8.0"])
+
+    # A repository that uses the engine through pip accepts it, under its real name.
+    plain = work.run(command, pip)
+    assert plain.returncode == 0, plain.stdout + plain.stderr
+    assert _selection(plain).endswith(f"artifact=pip {label}")
+
+    asked = work.run(command, pip, "--conventions-version", "9.8.0")
+    assert asked.returncode == 1
+    assert "9.8.0 is not installed" in asked.stdout
+    assert f"Not used: policy-check 9.8.0 ({kind} install, not a release)" in asked.stdout
+    offline = work.run(command, pinned, "--offline", "--policy-only")
+    assert offline.returncode == 1
+    assert "offline artifact missing" in offline.stdout and f"9.8.0 ({kind} install" in offline.stdout
+    assert "PASS" not in asked.stdout + offline.stdout
+    assert work.network_commands() == []
+
+    for args in (("--fetch-engine",), ("--fetch-engine", "--conventions-version", "9.8.0")):
+        fetched = work.run(command, pip, *args)
+        assert fetched.returncode == 0, fetched.stdout + fetched.stderr
+        assert f"artifact=cache@{commits['9.8.0']}" in _selection(fetched)
+
+
+def test_an_install_from_a_wheel_is_the_release(work):
+    commits = work.engine_remote("9.8.0")
+    command = _interpreter(work, "9.8.0", None)
+    pinned = _workflow_target(work, "workflow", "9.8.0", commits["9.8.0"])
+    for args in (("--offline",), ("--conventions-version", "9.8.0"), ("--fetch-engine",)):
+        result = work.run(command, pinned, "--policy-only", *args)
+        assert result.returncode == 0, result.stdout + result.stderr
+        assert _selection(result).endswith("artifact=pip policy-check==9.8.0")
+    assert work.network_commands() == []
+
+
 def test_parallel_first_fetches_share_one_cache(work):
     commits = work.engine_remote("9.8.0")
     repos = [work.target(f"parallel-{number}", "9.8.0") for number in range(4)]
@@ -843,6 +935,81 @@ def test_skill_checkout_hands_a_foreign_source_to_its_own_runtime(work, skill):
     assert result.returncode == 0, result.stdout + result.stderr
     assert f"source={ARC_URL} (.gitlab-ci.yml:2 include project)" in _selection(result)
     assert "artifact=installed-bundle v9.8.0@" in _selection(result)
+
+
+# --- what the verdict is about --------------------------------------------------------
+
+
+def _revision(result) -> str:
+    lines = [line for line in result.stdout.splitlines() if line.startswith("revision: ")]
+    assert len(lines) == 1, result.stdout + result.stderr
+    assert result.stdout.index(lines[0]) < result.stdout.index("engine: ")
+    return lines[0]
+
+
+def test_uncommitted_changes_are_named_before_the_verdict(work, skill):
+    repo = work.target("dirty", "9.8.1")
+    clean = work.run(skill, repo, "--policy-only")
+    assert _revision(clean) == f"revision: {work.git(repo, 'rev-parse', 'HEAD')}"
+
+    readme = (repo / "README.md").read_text()
+    (repo / "README.md").write_text("# x\n")
+    work.git(repo, "commit", "-qam", "docs: break the readme")
+    head = work.git(repo, "rev-parse", "HEAD")
+    assert _last(work.run(skill, repo, "--policy-only")) == "PREFLIGHT FAIL"
+    # The fix is on disk only: the rules see it, the pull request does not have it.
+    (repo / "README.md").write_text(readme)
+    fixed = work.run(skill, repo, "--policy-only")
+    assert _last(fixed) == "PREFLIGHT PASS"
+    assert _revision(fixed).startswith(f"revision: {head} + uncommitted changes")
+    assert "not in the PR diff; commit them and rerun" in _revision(fixed)
+
+    work.git(repo, "checkout", "-q", "--", "README.md")
+    work.git(repo, "config", "core.quotePath", "false")
+    with open(os.fsencode(repo) + b"/\xe9.py", "wb"):  # not UTF-8
+        pass
+    assert "+ uncommitted changes" in _revision(work.run(skill, repo, "--policy-only"))
+
+
+def test_pr_mode_judges_only_a_checkout_that_contains_the_pr(work, skill):
+    repo = work.target("pr", "9.8.1")
+    local = work.git(repo, "rev-parse", "HEAD")
+    work.git(repo, "commit", "-q", "--allow-empty", "-m", "docs: pushed by someone else")
+    pushed = work.git(repo, "rev-parse", "HEAD")
+    own = "https://github.com/hamanpaul/target"
+
+    def run(pr: str, head: str):
+        metadata = {
+            "title": "docs: selection", "body": "x", "labels": [], "baseRefName": "main",
+            "headRefName": work.git(repo, "branch", "--show-current"), "headRefOid": head,
+            "url": pr if "://" in pr else f"{own}/pull/{pr}",
+        }
+        (work.base / "shims" / "gh").write_text(
+            "#!/usr/bin/env bash\n"
+            f"if [[ $1 == pr ]]; then echo {shlex.quote(json.dumps(metadata))}\n"
+            f"else echo {shlex.quote(json.dumps({'visibility': 'PRIVATE', 'url': own}))}; fi\n"
+        )
+        return subprocess.run(
+            [*skill, "--policy-only", "--pr", pr],
+            cwd=repo, env=work.env, capture_output=True, text=True, check=False,
+        )
+
+    for pr in ("97", f"{own}/pull/97"):
+        current = run(pr, pushed)
+        assert current.returncode == 0, current.stdout + current.stderr
+        assert _revision(current) == f"revision: {pushed}"
+    assert run("97", local).returncode == 0  # commits not pushed yet are fine
+
+    foreign = run("https://github.com/someone/else/pull/5", pushed)
+    assert foreign.returncode == 2
+    assert f"--pr names a pull request outside {own}" in foreign.stderr
+
+    work.git(repo, "reset", "-q", "--hard", local)
+    for head in (pushed, "f" * 40):  # the second was never fetched
+        stale = run("97", head)
+        assert stale.returncode == 2
+        assert f"PR head {head} is not contained in the local HEAD {local}" in stale.stderr
+        assert "PASS" not in stale.stdout
 
 
 def test_activating_an_older_release_does_not_change_what_a_pin_selects(work):

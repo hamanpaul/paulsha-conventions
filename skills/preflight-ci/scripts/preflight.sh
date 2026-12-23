@@ -7,7 +7,8 @@ TARGET_ROOT="$(git rev-parse --show-toplevel 2>/dev/null)" || {
   exit 2
 }
 
-ENGINE_ROOT="$(git -C "$SKILL_DIR" rev-parse --show-toplevel 2>/dev/null || true)"
+# A git hook in a linked worktree inherits GIT_DIR, which would name the target here.
+ENGINE_ROOT="$(env -u GIT_DIR -u GIT_WORK_TREE git -C "$SKILL_DIR" rev-parse --show-toplevel 2>/dev/null || true)"
 if [[ -z "$ENGINE_ROOT" || ! -f "$ENGINE_ROOT/policy_check/preflight.py" ]]; then
   PHYSICAL_RUNTIME_ROOT=""
   case "$SKILL_DIR" in
@@ -34,6 +35,16 @@ if [[ -z "$ENGINE_ROOT" || ! -f "$ENGINE_ROOT/policy_check/preflight.py" ]]; the
   }
   PSC_CONVENTIONS_ROOT="$RUNTIME_ROOT" exec "$LAUNCHER" --repo "$TARGET_ROOT" "$@"
 fi
+
+for argument in "$@"; do
+  option="${argument%%=*}"
+  # argparse also takes any abbreviation that is not ambiguous.
+  if [[ "$option" == --repo ||
+    ( "$option" == --?* && ( --engine-source == "$option"* || --installed-manifest == "$option"* ) ) ]]; then
+    echo "ERROR: $option is set by this skill: it checks the repository it runs in with its own checkout; run it from the target repository" >&2
+    exit 2
+  fi
+done
 
 PYTHON_BIN="${PSC_PREFLIGHT_PYTHON:-python3}"
 case "$PYTHON_BIN" in

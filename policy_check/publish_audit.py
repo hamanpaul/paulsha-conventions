@@ -41,6 +41,9 @@ OUT_OF_REACH = (
     "edit histories of issues, PRs and comments (no REST API returns them; "
     "delete old revisions one by one in the web UI)",
     "wiki, discussions, projects, Actions artifacts and caches, release assets",
+    "names of PR head branches, labels and milestones; branch, title and job names of Actions "
+    "runs; the repository description and topics",
+    "Git LFS objects (only their pointer files are read) and submodule contents",
     "text inside images, archives and other encoded files (only their raw bytes are searched), "
     "and non-ASCII markers in files that are neither UTF-8 nor UTF-16",
     "commits that no ref reaches but GitHub still serves by SHA (for example after a force-push)",

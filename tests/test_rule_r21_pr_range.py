@@ -363,6 +363,33 @@ def test_marker_in_an_ordinary_message_line_is_reported_in_a_private_repo(tmp_pa
     assert result.detail == f"{sha[:12]} message:1 marker"
 
 
+def test_signed_tag_embedded_in_a_merge_commit_is_scanned(repo, tmp_path):
+    """合併簽章 tag 後，tagger 與 tag 訊息留在 merge commit 裡，刪掉 tag 也還在。"""
+    signer = tmp_path / "signer"
+    signer.write_text(
+        "#!/bin/sh\ncat >/dev/null\n"
+        "printf '\\n[GNUPG:] SIG_CREATED D 1 8 00 0 0\\n' >&2\n"
+        "printf -- '-----BEGIN PGP SIGNATURE-----\\n\\nx\\n-----END PGP SIGNATURE-----\\n'\n",
+        encoding="utf-8",
+    )
+    signer.chmod(0o755)
+    repo.git("checkout", "-q", "-b", "side")
+    repo.commit("side")
+    repo.git("-c", f"gpg.program={signer}", "tag", "-s", "-u", "k", "v1",
+             "-m", f"release\n\nbuilt in {HOME}x", committer=EMPLOYER_EMAIL)
+    repo.git("checkout", "-q", "feature/x")
+    repo.commit("work")
+    repo.git("merge", "-q", "--no-ff", "-m", "merge v1", "v1")
+    repo.git("tag", "-d", "v1")
+    sha = repo.git("rev-parse", "HEAD")
+    result = repo.check()
+    assert result.status == Status.FAIL
+    assert result.detail.splitlines() == [
+        f"{sha[:12]} mergetag tagger identity", f"{sha[:12]} mergetag message:3 structural",
+    ]
+    _assert_redacted(result)
+
+
 def test_range_detail_is_capped_but_counts_are_complete(repo):
     repo.add_then_delete("many.txt", "".join(f"{HOME}{n}\n" for n in range(30)))
     result = repo.check()
@@ -491,6 +518,23 @@ def test_missing_provider_commit_is_not_replaced_by_another_revision(repo, missi
     assert result.status == Status.WARN
     assert "NOT evaluated" in result.message and result.detail == ""
     assert result.unevaluated_part == "PR commit range"
+
+
+@pytest.mark.parametrize("ref", ["refs/heads/feature/x", "refs/remotes/origin/feature/x"])
+def test_checkout_without_the_named_head_is_not_a_clean_range(repo, ref):
+    repo.add_then_delete("a.txt", f"{HOME}x\n")
+    head = repo.git("rev-parse", "HEAD")
+    repo.git("checkout", "-q", "main")
+    repo.git("branch", "-D", "feature/x")
+    repo.git("rm", "-q", "old.txt")
+    repo.commit("clean")
+    repo.git("update-ref", ref, head)
+    result = repo.check()
+    assert result.status == Status.WARN
+    assert "HEAD does not contain the PR head branch" in result.message
+    assert result.unevaluated_part == "PR commit range"
+    repo.git("merge", "-q", "--no-ff", "-s", "ours", "-m", "synthetic", head)
+    assert repo.check().status == Status.FAIL
 
 
 def test_shallow_clone_warns_instead_of_passing(repo, tmp_path):
@@ -634,6 +678,64 @@ def test_pull_request_event_fails_end_to_end_without_leaking(repo, monkeypatch, 
     out = capsys.readouterr().out
     assert "structural:1" in out and "identity:1" in out
     assert HOME not in out and EMPLOYER not in out
+
+
+# --worktree：尚未 commit 的內容
+
+def _worktree(repo: Repo, capsys) -> tuple[int, str]:
+    code = cli.main(["--repo", str(repo.root), "--worktree", "--only", "R-21"])
+    return code, capsys.readouterr().out
+
+
+@pytest.fixture
+def _no_provider(monkeypatch):
+    for name in ("CI_MERGE_REQUEST_IID", "GITHUB_EVENT_PATH", "POLICY_PR_LABELS_FILE"):
+        monkeypatch.delenv(name, raising=False)
+
+
+@pytest.mark.parametrize("stage", ["untracked", "staged", "staged then deleted", "committed"])
+def test_worktree_checks_a_new_file_name_at_every_stage(repo, capsys, _no_provider, stage):
+    name = f"{EMPLOYER}.txt"
+    repo.write(name, "x\n")
+    if stage != "untracked":
+        repo.git("add", "-A")
+    if stage == "staged then deleted":
+        (repo.root / name).unlink()
+    if stage == "committed":
+        repo.commit("add")
+    code, out = _worktree(repo, capsys)
+    assert code == 1
+    assert "file name ***.txt marker" in out and EMPLOYER not in out
+
+
+@pytest.mark.parametrize("staged", [True, False])
+def test_worktree_does_not_call_a_moved_name_new(repo, capsys, _no_provider, staged):
+    repo.git("checkout", "-q", "main")
+    repo.write(f"docs/{EMPLOYER}.md", "a\n")
+    repo.commit("old name")
+    repo.publish_main()
+    repo.git("checkout", "-q", "feature/x")
+    repo.git("rebase", "-q", "main")
+    (repo.root / "docs").rename(repo.root / "guide")
+    if staged:
+        repo.git("add", "-A")
+    assert _worktree(repo, capsys)[0] == 0
+
+
+def test_worktree_scans_untracked_files_even_when_the_base_is_unknown(repo, capsys, _no_provider):
+    repo.git("update-ref", "-d", "refs/remotes/origin/main")
+    assert _worktree(repo, capsys)[0] == 0
+    repo.write("n.md", f"{HOME}x\n")
+    code, out = _worktree(repo, capsys)
+    assert code == 1 and "n.md:1 structural" in out
+
+
+def test_worktree_that_git_cannot_read_is_not_a_pass(repo, capsys, _no_provider):
+    (repo.root / ".git/index").write_bytes(b"broken")
+    code, out = _worktree(repo, capsys)
+    assert "R-21 — warn" in out
+    assert "Uncommitted changes NOT evaluated" in out
+    assert "R-21 (uncommitted changes" in out
 
 
 # 範本與 marker 清單一致

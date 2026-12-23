@@ -90,7 +90,12 @@ def render(
             lines.append("")
             for r in sorted(leftovers, key=lambda x: x.rule_id):
                 lines += _render_rule(r)
-    return "\n".join(lines)
+    return printable("\n".join(lines))
+
+
+def printable(text: str) -> str:
+    """非 UTF-8 檔名以 surrogate 帶進來，直接輸出會拋 UnicodeEncodeError 而失去整份報告。"""
+    return text.encode("utf-8", "backslashreplace").decode("utf-8")
 
 
 def _escape_data(value: str) -> str:
@@ -113,7 +118,7 @@ def _print_for_actions(report: str, fails: Sequence[RuleResult]) -> None:
     print(f"::{token}::")
     for r in sorted(fails, key=lambda x: x.rule_id):
         title = _escape_property(f"policy-check {r.rule_id}")
-        print(f"::error title={title}::{_escape_data(r.message)}")
+        print(f"::error title={title}::{_escape_data(printable(r.message))}")
 
 
 def emit(

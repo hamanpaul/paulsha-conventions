@@ -183,8 +183,14 @@ launcher 不認得本節的選項；selector 列出的安裝指令因此以
 
 每次執行在各 gate 之前印一行 `selection:`，含來源、精確版本、artifact 種類
 （`installed-bundle`／`source-checkout`／`cache@<sha>`／`pip`）與來源、版本各自的
-選擇依據。版本號相同但來源不同的 artifact 以此行的來源 URL 與 commit 區分。執行者
-（引擎或另一 distribution 的 launcher）早於 1.0.20 時，由交棒的 launcher 代印。
+選擇依據。以 editable 或本機目錄安裝的 `policy-check` 不是 release：只有 repo 宣告
+`conventions_engine.mode: pip` 時才使用，並標示為
+`pip policy-check==X (editable install, not a release)`；`--conventions-version`、
+`--fetch-engine` 與 offline fallback 都不採用。版本號相同但來源不同的 artifact 以此行的
+來源 URL 與 commit 區分。執行者（引擎或另一 distribution 的 launcher）早於 1.0.20 時，由交棒的 launcher 代印。
+
+1.0.20 起的引擎另印一行 `revision:`，列出受檢的 commit 與是否有未 commit 的變更，並核對
+`--pr` 的 head commit 在本地 HEAD 內。repo pin 更舊的 release 時沒有這兩項，須自行確認。
 
 ### 外部指定版本
 
@@ -210,10 +216,13 @@ repo 內容。刻意不提供環境變數：殘留的 export 會靜默蓋過每�
 group）。include 只在專案名為 `paulsha-conventions`、`arc-conventions` 或與執行中、
 已安裝的 distribution 同名時才算引擎來源，因此 `devops/coding-conventions` 之類的
 專案不受影響。路徑比對不分大小寫；`run: |` 等 block scalar 內的文字不算宣告。
-宣告只含 repository path、不含 host；實際使用的 host 見 selection 行。
+`component` 與 `remote` 寫明 host 時，host 也必須與 distribution 相符；其他寫法（含
+以 CI 變數表示 host 者）只比對 repository path，實際使用的 host 見 selection 行。
+include 指向執行中 distribution 的 mirror 時，以不含 host 的
+`--conventions-source <owner>/<repo>` 指明。
 
-launcher 沒有 YAML parser，以逐行方式讀取。經 anchor 或折行寫成的引用由 1.0.20 起
-的引擎以 YAML 再讀一次並照同一規則處理；repo pin 更舊的引擎時，這種寫法不會被發現。
+launcher 沒有 YAML parser，以逐行方式讀取。經 anchor、merge key 或折行寫成的引用由
+1.0.20 起的引擎以 YAML 再讀一次並照同一規則處理；repo pin 更舊的引擎時，這種寫法不會被發現。
 
 來源是另一個 distribution 時，在本 runtime root 及其同層目錄、`XDG_DATA_HOME` 與
 `~/.local/share` 尋找 manifest 身分相符的 runtime，並執行**它自己的** launcher，

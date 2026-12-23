@@ -11,6 +11,7 @@ import yaml
 
 from policy_check import cli, pr_context
 from policy_check.report import emit
+from policy_check.rules._doc_links import resolve_base
 from policy_check.rules.base import RuleContext, RuleResult, Status, not_evaluated
 from policy_check.rules.r09_code_changelog_sync import R09CodeChangelogSync
 from policy_check.rules.r11_pr_body_checklist import R11PrBodyChecklist
@@ -107,6 +108,7 @@ def test_uncomputable_diff_in_a_pr_warns_instead_of_passing(tmp_path, rule):
     result = rule().check(context)
     assert result.status == Status.WARN
     assert "not evaluated" in result.message
+    assert result.unevaluated_part == "PR change set"
 
 
 def test_changes_known_distinguishes_empty_diff_from_missing_base(repo):
@@ -135,6 +137,17 @@ def test_r22_names_the_part_a_bare_run_cannot_see(repo, monkeypatch, capsys):
     assert "- pass: 1 (1 only partly evaluated)" in out
     assert "> NOT evaluated: R-22 (symbols removed by this change)" in out
 
+    (repo / "docs").mkdir()
+    (repo / "docs" / "a.md").write_text("see `gone.py`\n", encoding="utf-8")
+    _git(repo, "add", ".")
+    _git(repo, "commit", "-qm", "docs")
+    assert cli.main(["--repo", str(repo), "--only", "R-22"]) == 0
+    out = capsys.readouterr().out
+    assert "pre-existing" not in out
+    assert (
+        "R-22 (whether dangling references are new, symbols removed by this change)" in out
+    )
+
     monkeypatch.setattr(pr_context, "load_pr_meta", lambda: {
         "provider": "github", "pr_base_ref": "main", "pr_head_ref": "feature/x",
     })
@@ -160,6 +173,85 @@ def test_r22_uses_the_base_commit_gitlab_provides(repo, monkeypatch):
     monkeypatch.setenv("CI_MERGE_REQUEST_TARGET_BRANCH_NAME", "main")
     monkeypatch.setenv("CI_MERGE_REQUEST_DIFF_BASE_SHA", base)
     assert cli.main(["--repo", str(repo), "--only", "R-22"]) == 1
+
+
+MOC = "moc:\n  map: docs/MOC.md\n"
+
+
+def _breaking_branch(repo: Path) -> None:
+    """目前分支刪掉一個被引用的 symbol、一個被連結的檔案與一份地圖上的 plan。"""
+    for name, text in {
+        ".project-policy.yml": (repo / ".project-policy.yml").read_text(encoding="utf-8") + MOC,
+        "README.md": "Call `compute_total`, see `api_old.py`.\n",
+        "api.py": "def compute_total():\n    return 1\n",
+        "api_old.py": "", "docs/superpowers/plans/p.md": "plan\n",
+        "docs/MOC.md": "[p](superpowers/plans/p.md)\n",
+    }.items():
+        (repo / name).parent.mkdir(parents=True, exist_ok=True)
+        (repo / name).write_text(text, encoding="utf-8")
+    _git(repo, "add", ".")
+    _git(repo, "commit", "-qm", "base")
+    _git(repo, "update-ref", "refs/remotes/origin/main", "HEAD")
+    _git(repo, "checkout", "-qb", "feature/x")
+    _break(repo)
+    _git(repo, "commit", "-qam", "remove")
+
+
+def _break(repo: Path) -> None:
+    (repo / "api.py").write_text("", encoding="utf-8")
+    (repo / "api_old.py").unlink()
+    (repo / "docs/superpowers/plans/p.md").unlink()
+
+
+def _pr(monkeypatch, **meta) -> None:
+    monkeypatch.setattr(pr_context, "load_pr_meta", lambda: {
+        "provider": "github", "pr_base_ref": "main", "pr_head_ref": "feature/x", **meta,
+    })
+
+
+DOC_RULES = ["--only", "R-22,R-24"]
+
+
+@pytest.mark.parametrize("missing", ["head", "base", "merge base"])
+def test_doc_rules_do_not_judge_a_checkout_that_is_not_the_pr(
+    repo, monkeypatch, capsys, tmp_path, missing
+):
+    _breaking_branch(repo)
+    head = _git(repo, "rev-parse", "HEAD")
+    _pr(monkeypatch, pr_head_sha=head)
+    assert cli.main(["--repo", str(repo), *DOC_RULES]) == 1
+    if missing == "head":           # pull_request_target 的預設 checkout
+        _git(repo, "checkout", "-q", "main")
+    elif missing == "base":
+        _pr(monkeypatch, pr_head_sha=head, pr_base_sha="0" * 39 + "1")
+    else:                           # 各自 depth=1 取得的 base 與 head
+        clone = tmp_path / "clone"
+        _git(tmp_path, "clone", "-q", "--depth=1", "--no-single-branch", repo.as_uri(), str(clone))
+        repo = clone
+    capsys.readouterr()
+    assert cli.main(["--repo", str(repo), *DOC_RULES]) == 0
+    out = capsys.readouterr().out
+    assert "R-22 — warn" in out and "R-24 — warn" in out
+    assert "symbols removed by this change)" in out
+    assert "R-24 (whether dangling references are new)" in out
+
+
+def test_r24_names_what_a_bare_run_cannot_tell(repo, capsys):
+    _breaking_branch(repo)
+    assert cli.main(["--repo", str(repo), "--only", "R-24"]) == 0
+    assert "> NOT evaluated: R-24 (whether dangling references are new)" in capsys.readouterr().out
+
+
+def test_stale_local_branch_does_not_replace_the_remote_base(repo):
+    fork = _git(repo, "rev-parse", "HEAD")
+    _git(repo, "commit", "-q", "--allow-empty", "-m", "newer")
+    newer = _git(repo, "rev-parse", "HEAD")
+    _git(repo, "update-ref", "refs/remotes/origin/main", newer)
+    _git(repo, "checkout", "-qb", "feature/x")
+    _git(repo, "branch", "-f", "main", fork)
+    assert resolve_base(repo, "main") == newer
+    _git(repo, "update-ref", "-d", "refs/remotes/origin/main")
+    assert resolve_base(repo, "main") == fork
 
 
 @pytest.mark.parametrize("in_pr", [False, True])
@@ -379,7 +471,22 @@ def test_engine_checkout_does_not_make_the_tree_dirty(repo):
     assert pr_context.tested_revision(repo) == _git(repo, "rev-parse", "HEAD")
 
 
-def test_dirty_tree_is_not_reported_as_the_commit(repo):
+def test_revision_describes_the_tree_before_the_rules_ran(repo, capsys):
+    """規則會執行 repo 宣告的命令；命令留下的檔案不是被測內容。"""
+    (repo / ".project-policy.yml").write_text(
+        (repo / ".project-policy.yml").read_text(encoding="utf-8")
+        + "generated_facts:\n  - {command: 'touch left-behind', reflected_in: README.md, marker: m}\n",
+        encoding="utf-8",
+    )
+    _git(repo, "commit", "-qam", "config")
+    cli.main(["--repo", str(repo), "--only", "R-26"])
+    assert (repo / "left-behind").exists()
+    assert "uncommitted changes" not in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("show_untracked", ["normal", "no"])
+def test_dirty_tree_is_not_reported_as_the_commit(repo, show_untracked):
+    _git(repo, "config", "status.showUntrackedFiles", show_untracked)
     (repo / "new.txt").write_text("x", encoding="utf-8")
     assert pr_context.tested_revision(repo).endswith("+ uncommitted changes")
 
@@ -437,6 +544,26 @@ def test_worktree_without_a_base_is_not_a_pass(repo, capsys):
     _git(repo, "update-ref", "-d", "refs/remotes/origin/main")
     code, out = _r09(repo, capsys)
     assert code == 0 and "R-09 — warn" in out and "not evaluated" in out
+
+
+def test_worktree_doc_rules_name_the_uncommitted_part(repo, capsys):
+    _breaking_branch(repo)
+    _git(repo, "reset", "-q", "--hard", "main")
+    args = ["--repo", str(repo), *DOC_RULES, "--worktree"]
+    assert cli.main(args) == 0
+    assert "NOT evaluated" not in capsys.readouterr().out
+    _break(repo)
+    assert cli.main(args) == 0
+    out = capsys.readouterr().out
+    assert "R-22 — warn" in out and "R-24 — warn" in out
+    assert "> NOT evaluated: R-22 (uncommitted changes), R-24 (uncommitted changes)" in out
+
+
+def test_worktree_says_when_it_guessed_the_base(repo, capsys):
+    assert "(assumed: this clone does not record origin's default branch)" in _r09(repo, capsys)[1]
+    assert "assumed" not in _r09(repo, capsys, "--pr-base-ref", "main")[1]
+    _git(repo, "symbolic-ref", "refs/remotes/origin/HEAD", "refs/remotes/origin/main")
+    assert "assumed" not in _r09(repo, capsys)[1]
 
 
 def test_worktree_conflicts_with_a_pr_event(repo, monkeypatch, capsys):

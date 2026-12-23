@@ -27,6 +27,9 @@ else
 fi
 
 export PYTHONPATH="${REPO_ROOT}${PYTHONPATH:+:${PYTHONPATH}}"
+# Every call below needs -P: the working directory is the repository under test, and
+# without it Python would import that repository's policy_check instead of this engine.
+# Not PYTHONSAFEPATH, which the commands that the repository declares would inherit.
 
 # Validate the canonical manifest and legacy alias through the engine's single
 # resolution path, including dual-file semantic conflict detection.
@@ -68,13 +71,13 @@ except policy_config.ConfigError as exc:
 PYEOF
 )
 
-  if ! "$PYTHON_BIN" -c "$VALIDATION_SCRIPT" "$WORKSPACE/$REPO_INPUT" "$PROFILE_INPUT" "$VERSION_INPUT"; then
+  if ! "$PYTHON_BIN" -P -c "$VALIDATION_SCRIPT" "$WORKSPACE/$REPO_INPUT" "$PROFILE_INPUT" "$VERSION_INPUT"; then
     echo "Profile/version validation failed. See error above." >&2
     exit 1
   fi
 fi
 
-ARGS=(-m policy_check --repo "$REPO_INPUT")
+ARGS=(-P -m policy_check --repo "$REPO_INPUT")
 
 if [[ -n "$PR_TITLE_INPUT" ]]; then
   ARGS+=(--pr-title "$PR_TITLE_INPUT")

@@ -22,6 +22,7 @@ shareable` 跳過。偵測結果 MUST 分成 `structural`、`credential`、`mark
 `identity`：結構與憑證偵測器恆啟用；marker 與 identity 沿用 baseline 與 per-repo
 extend-only 設定，且 `public_names` 只能抑制這兩類。文字檔不限 UTF-8：帶 BOM 的 UTF-16
 與 Big5、Latin-1 等舊編碼 MUST 一併比對；沒有讀取的 binary 檔 MUST 在訊息中列出數量。
+credential 與 marker 的字界 MUST 只看 ASCII 英數字與底線：緊貼中文的 token 與緊貼英數字的中文 marker 同樣命中。
 
 R-21 MUST 依下列矩陣採用最嚴重 verdict：
 
@@ -56,6 +57,10 @@ R-21 MUST 依下列矩陣採用最嚴重 verdict：
 - **WHEN** `tier: shareable` repo 有 Big5 或 UTF-16 編碼的文字檔，內含家目錄絕對路徑
 - **THEN** R-21 回報 FAIL
 
+#### Scenario: token 緊貼中文
+- **WHEN** 檔案內容的 marker 或 credential 前後直接接中文字，沒有空白
+- **THEN** R-21 依判定矩陣回報
+
 #### Scenario: 沒有讀取的 binary 不隱藏
 - **WHEN** repo 有內容為 binary、但副檔名不在跳過清單的檔案，且沒有其他命中
 - **THEN** R-21 回報 PASS，訊息列出未讀取的 binary 檔數量
@@ -68,6 +73,24 @@ R-21 MUST 依下列矩陣採用最嚴重 verdict：
 - **WHEN** repo 沒有任何 R-21 命中
 - **THEN** R-21 回報 PASS；visibility unknown 時訊息仍明示 unknown
 
+### Requirement: 本機關卡必須掃描未 commit 的內容
+`--worktree` 時，R-21 MUST 另外掃描未追蹤（但未被 ignore）的檔案、index 內容與工作樹不同的檔案的
+index 版本，以及尚未 commit 的新檔名，且不因 base 未知而略過；搬移目錄 MUST NOT 使既有檔名算成新
+檔名。index 版本的命中 MUST 以 `index <path>:<line>` 與工作樹版本區分。git 無法提供這些內容時 MUST
+至少回報 WARN。
+
+#### Scenario: 改好後忘了重新 git add
+- **WHEN** 已 `git add` 的檔案含機密，工作樹版本已改乾淨但未重新 `git add`，並在 pre-commit hook 執行
+- **THEN** R-21 回報 `index <path>:<line>`，commit 不成立
+
+#### Scenario: 只 commit 部分檔案
+- **WHEN** `git commit <path>` 觸發 pre-commit hook，而機密在另一個已 `git add` 的檔案
+- **THEN** R-21 以這次 commit 的 index 判定，不回報該檔的 index 版本
+
+#### Scenario: 新檔名命中
+- **WHEN** 未追蹤或已 `git add` 的新檔案，檔名含 marker
+- **THEN** R-21 以 `file name` 回報，該名稱以 `***` 遮蔽
+
 ### Requirement: PR 範圍內每個 commit 新增的內容必須納入掃描
 有 PR context 時，R-21 MUST 在 head tree 之外，另掃描 base 到 PR head 之間每個 commit
 新增的檔案內容、新增的檔名與 commit 訊息，並使用與 tree 掃描相同的偵測器、路徑豁免與編碼
@@ -76,6 +99,7 @@ R-21 MUST 依下列矩陣採用最嚴重 verdict：
 MUST NOT 被視為 PR 的一部分。base 原本就有的內容，以及 merge commit 從任一 parent 帶入的
 內容（含分支已將該檔改名的情形），MUST NOT 當成新增。
 命中時訊息 MUST 說明事後刪檔不足以修正，須改寫分支歷史或重建 PR。
+merge commit 內嵌的簽章 tag（`mergetag`）的 tagger 與訊息 MUST 視同該 commit 的身分與訊息。
 
 #### Scenario: 新增後又刪除的內容仍失敗
 - **WHEN** `tier: shareable` repo 的 PR 某個 commit 新增含家目錄絕對路徑的檔案，後續 commit 又刪除它
@@ -105,6 +129,10 @@ MUST NOT 被視為 PR 的一部分。base 原本就有的內容，以及 merge c
 - **WHEN** merge commit 的結果含有任何 parent 都沒有的命中行
 - **THEN** R-21 將它視為該 merge commit 新增的內容
 
+#### Scenario: 合併簽章 tag
+- **WHEN** PR 合併一個簽章 tag，tagger email 含 marker，且該 tag 之後被刪除
+- **THEN** R-21 回報該 merge commit 的 `mergetag tagger identity`
+
 ### Requirement: PR 範圍的 commit 身分必須比對機密標記
 有 PR context 時，R-21 MUST 以同一份 effective markers 比對範圍內每個 commit 原始物件的
 author 與 committer 姓名與 email，命中歸類為 `identity`；commit 訊息裡 `Signed-off-by:`、
@@ -127,7 +155,8 @@ author 與 committer 姓名與 email，命中歸類為 `identity`；commit 訊�
 ### Requirement: 未掃描的 commit 範圍不得回報為通過
 R-21 在有 PR context 但 commit 範圍不完整時 MUST 至少回報 WARN 並說明原因，包括 base 或
 head 不在本機，或 shallow clone 截斷 PR 或 base 的歷史，以致無法確定哪些 commit 屬於
-這個 PR。provider 指定的 base 或 head commit 不在本機時 MUST NOT 改掃其他 revision。
+這個 PR。provider 指定的 base 或 head commit 不在本機時 MUST NOT 改掃其他 revision；provider 沒有
+給 head commit，而指名的 head 分支有 commit 不在 `HEAD` 中時同樣未評估。
 沒有 PR context 時 tree 掃描 MUST 照常執行，
 且訊息 MUST 說明 commit 範圍未評估。
 
@@ -142,6 +171,10 @@ head 不在本機，或 shallow clone 截斷 PR 或 base 的歷史，以致無�
 #### Scenario: 截斷處早於整個 PR 範圍仍會掃描
 - **WHEN** shallow clone 的截斷處早於 PR 範圍內所有 commit
 - **THEN** R-21 照常掃描該範圍
+
+#### Scenario: checkout 不是指名的 head 分支
+- **WHEN** 以 `--pr-head-ref` 指名某分支，但目前 checkout 的是不含它的另一個分支
+- **THEN** R-21 回報 WARN，不以 `HEAD` 的範圍回報通過
 
 #### Scenario: 沒有 PR context 時說明範圍未評估
 - **WHEN** 在沒有 PR context 的情況下執行，且 tree 沒有命中
@@ -249,8 +282,9 @@ R-xx gate 規則，也 MUST NOT 輸出命中內容。本機部分 MUST 涵蓋所
 commit 與 annotated tag 的身分和訊息，且 MUST 讀取 allow list 以外的所有檔案，包括 R-21
 不讀的 binary、`.venv` 與 `node_modules`；指定 GitHub repo 時 MUST 透過 REST API 另外涵蓋
 遠端 ref、issue／PR 內文與留言、review、release notes 與有明確上限的 Actions 日誌。
-每個範圍 MUST 標示 scanned、partially scanned 或 NOT scanned 及原因，無法透過 API 讀取的
-編輯紀錄 MUST 明列。
+每個範圍 MUST 標示 scanned、partially scanned 或 NOT scanned 及原因。工具一律不讀的部分 MUST
+每次明列，包括編輯紀錄、PR head 分支名稱、label 與 milestone、Actions run 的分支／標題／job 名稱、
+Git LFS 物件與 submodule 內容；它們不影響 exit code。
 
 #### Scenario: 完整且無命中
 - **WHEN** 要求的範圍都已掃完且沒有命中

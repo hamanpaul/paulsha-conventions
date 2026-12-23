@@ -109,8 +109,10 @@ def test_github_context_uses_live_metadata(monkeypatch, tmp_path) -> None:
                 "labels": [{"name": "wip"}],
                 "baseRefName": "main",
                 "headRefName": "feature/live",
+                "headRefOid": "a" * 40,
+                "url": "https://github.com/Owner/Repo/pull/46",
             },
-            {"visibility": "PRIVATE"},
+            {"visibility": "PRIVATE", "url": "https://github.com/owner/repo"},
         ]
     )
     seen_envs = []
@@ -139,6 +141,7 @@ def test_github_context_uses_live_metadata(monkeypatch, tmp_path) -> None:
         base="main",
         head="feature/live",
         visibility="private",
+        head_sha="a" * 40,
     )
     assert len(seen_envs) == 2
     assert all(env["GH_TOKEN"] == "test-gh-token" for env in seen_envs)
@@ -245,7 +248,9 @@ def test_resolve_engine_populates_fresh_online_cache(monkeypatch, tmp_path) -> N
     checkout.mkdir()
     calls: list[tuple[Path, str, str]] = []
     monkeypatch.setattr(preflight, "_self_engine", lambda *_a: None)
-    monkeypatch.setattr(preflight, "_installed_version", lambda: None)
+    monkeypatch.setattr(
+        preflight, "_installed_engine", lambda: preflight.InstalledEngine(None, "none")
+    )
     monkeypatch.setattr(preflight, "_verify_cache", lambda *_a: None)
     monkeypatch.setattr(
         preflight,
@@ -269,7 +274,9 @@ def test_resolve_engine_uses_verified_cached_offline(monkeypatch, tmp_path) -> N
     checkout = tmp_path / "verified"
     checkout.mkdir()
     monkeypatch.setattr(preflight, "_self_engine", lambda *_a: None)
-    monkeypatch.setattr(preflight, "_installed_version", lambda: None)
+    monkeypatch.setattr(
+        preflight, "_installed_engine", lambda: preflight.InstalledEngine(None, "none")
+    )
     monkeypatch.setattr(preflight, "_verify_cache", lambda *_a: checkout)
     monkeypatch.setattr(
         preflight,
@@ -478,7 +485,9 @@ def test_resolve_engine_offline_missing_artifact_fails_without_network(
 ) -> None:
     _write_workflow(tmp_path)
     monkeypatch.setattr(preflight, "_self_engine", lambda *_a: None)
-    monkeypatch.setattr(preflight, "_installed_version", lambda: None)
+    monkeypatch.setattr(
+        preflight, "_installed_engine", lambda: preflight.InstalledEngine(None, "none")
+    )
     monkeypatch.setattr(preflight, "_verify_cache", lambda *_a: None)
     monkeypatch.setattr(
         preflight,
@@ -605,7 +614,8 @@ def test_populate_cache_rejects_existing_artifact(tmp_path: Path) -> None:
 
 def test_resolve_engine_pip_version_skew_fails(monkeypatch, tmp_path) -> None:
     monkeypatch.setattr(preflight, "_self_engine", lambda *_a: None)
-    monkeypatch.setattr(preflight, "_installed_version", lambda: "1.0.11")
+    installed = preflight.InstalledEngine("1.0.11", "1.0.11", release=True)
+    monkeypatch.setattr(preflight, "_installed_engine", lambda: installed)
     with pytest.raises(preflight.PreflightGateError, match="version mismatch"):
         preflight._resolve_engine(
             tmp_path,

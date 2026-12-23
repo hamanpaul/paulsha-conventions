@@ -21,7 +21,7 @@ TBD - created by archiving change gitlab-internalization. Update Purpose after a
 
 ### Requirement: changed_files 依 base 類型解析
 
-`changed_files` SHALL 依 base 是 commit SHA 或 branch name 走不同 diff 命令，避免把 SHA 塞入 `origin/<ref>` 樣板產生無效 ref 而靜默回空清單（導致 diff 依賴型規則假 PASS）。
+`changed_files` SHALL 依 base 是 commit SHA 或 branch name 走不同 diff 命令，避免把 SHA 塞入 `origin/<ref>` 樣板產生無效 ref 而靜默回空清單（導致 diff 依賴型規則假 PASS）。merged results pipeline 的 `HEAD` 是 target branch 與 MR 的合併結果，base SHALL 改用只有它提供的 `CI_MERGE_REQUEST_TARGET_BRANCH_SHA`，所有與 base 比較的規則才不會算入 target 上別人的變更。
 
 #### Scenario: base 為 SHA 不加 origin 前綴
 - **WHEN** GitLab 提供 `CI_MERGE_REQUEST_DIFF_BASE_SHA`
@@ -30,6 +30,10 @@ TBD - created by archiving change gitlab-internalization. Update Purpose after a
 #### Scenario: base 為 branch name 沿用 origin
 - **WHEN** 只有 target branch name（無 diff base SHA）
 - **THEN** 以 `git diff origin/<target>...HEAD` 取變更檔
+
+#### Scenario: merged results pipeline
+- **WHEN** `HEAD` 是 target 與 source 的合併結果，`CI_MERGE_REQUEST_TARGET_BRANCH_SHA` 為 target tip，且只有 target branch 新增了 changelog fragment、刪除了文件仍引用的檔案
+- **THEN** 變更集只含該 MR 的檔案，MR 改動 code 而沒有 fragment 時 R-09 回報 FAIL，R-22 不把該檔案算成本次移除
 
 ### Requirement: R-12 在 GitLab provider 下標 NA
 

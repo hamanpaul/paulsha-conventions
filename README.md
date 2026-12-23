@@ -150,8 +150,8 @@ commit comments, release notes, and Actions logs. It prints one coverage row per
 surface: scanned, partially scanned, or NOT scanned, with the reason. Exit code 0
 means no findings and nothing requested was left unscanned, 1 means findings, and
 2 means incomplete coverage or a usage error. Matched values are never printed.
-Edit histories cannot be read through the API, so check those by hand in the web
-UI.
+The report ends with what the tool never reads, such as edit histories, PR branch
+names, Actions run titles, and Git LFS objects; check those by hand.
 
 > `policy_check.publish_audit` is a read-only ops tool, **not** an R-xx gate rule.
 > It uses the repository's own `secret_scan` settings; in a bare clone it reads
@@ -167,7 +167,7 @@ Doc staleness is governed in three tiers; only Tier 2 is a deterministic gate:
 
 #### Standalone doc-drift Action (OSS-ready, #25)
 
-The doc↔code drift core of R-22 / R-24 is factored into a language-agnostic, zero-config shared kernel (`policy_check/doc_drift/`, organized by refs / paths / symbols / coverage / langs / provision primitives) and packaged as a standalone composite action (`.github/actions/doc-drift/`, see its [README](.github/actions/doc-drift/README.md)) that any repo can `uses:`. It does not require the target repo to adopt `.project-policy.yml`; symbol extraction uses universal-ctags scoped identity `(language, kind, scope, name)` diff, supporting **Python / bash / C / C++**. The action offers `doc-drift` and `moc` modes and supplies its own base/head SHA (so it does not fail up front under shallow checkout); FAIL blocks merge with a non-zero exit, WARN is advisory.
+The doc↔code drift core of R-22 / R-24 is factored into a language-agnostic, zero-config shared kernel (`policy_check/doc_drift/`, organized by refs / paths / symbols / coverage / langs / provision primitives) and packaged as a standalone composite action (`.github/actions/doc-drift/`, see its [README](.github/actions/doc-drift/README.md)) that any repo can `uses:`. It does not require the target repo to adopt `.project-policy.yml`; symbol extraction uses universal-ctags scoped identity `(language, kind, scope, name)` diff, supporting **Python / bash / C / C++**. The action offers `doc-drift` and `moc` modes and resolves its own base/head SHA; the checkout needs full history (`fetch-depth: 0`), and a shallow one ends with exit 2 instead of a guess; FAIL blocks merge with a non-zero exit, WARN is advisory.
 
 > **Complementary to lychee**: this action only guards against dangling in-repo code-artifact references; external URL liveness / HTTP / anchors are delegated to [lychee](https://github.com/lycheeverse/lychee-action).
 
@@ -338,10 +338,15 @@ files, and the report names the part of each that needs the PR's commits. A bare
 therefore does not predict the CI verdict; use the preflight below for that. The report header names the tested
 revision and where the PR context and labels came from.
 
-For an agent Stop hook or a pre-commit hook, add `--worktree`. It compares against the
-fork point from `origin`'s default branch (or `--pr-base-ref`) and includes uncommitted
-and untracked files, so R-09, R-18, and R-21 catch a problem before the commit exists or
-is pushed. PR title, body, and branch rules stay not evaluated; CI remains the authority.
+For an agent Stop hook or a pre-commit hook, add `--worktree`. R-09, R-18, and R-21 then
+also judge uncommitted and untracked files, so they catch a problem before the commit
+exists or is pushed. The base is the fork point from `origin`'s default branch, or from
+`--pr-base-ref`; if the clone does not record a default branch, `main` is assumed and the
+report header says so. When a staged file differs from its working copy, R-21 reads both
+and reports the staged one as `index <path>`; R-09 and R-18 look only at the working tree,
+so an unstaged changelog fragment counts. R-22 and R-24 do not judge uncommitted changes
+and warn about that. PR title, body, and branch rules stay not evaluated; CI remains the
+authority.
 
 #### 2. Local/offline preflight
 
@@ -377,9 +382,11 @@ The skill supplies its adjacent `paulsha-conventions` checkout as the verified
 source engine. It never executes a GitHub Actions workflow (it only reads the
 engine reference in it) and never clones or fetches an engine unless you pass
 `--fetch-engine`. The target repo's `policy_version` must match the deployed
-conventions checkout; a mismatch fails instead of using another engine. A full
-skill-driven run requires explicit `.project-policy.yml.preflight.steps`; use
-`--policy-only` only when that reduced scope is intentional.
+conventions checkout; a mismatch fails instead of using another engine. The skill
+judges the repository it is run from and rejects `--repo`, `--engine-source`, and
+`--installed-manifest`. A full skill-driven run requires explicit
+`.project-policy.yml.preflight.steps`; use `--policy-only` only when that reduced
+scope is intentional.
 
 ```bash
 policy-preflight \
@@ -408,15 +415,21 @@ repository decides, as before.
 - The source is detected from `conventions_engine.repo`, a workflow that uses
   `.github/workflows/reusable-policy-check.yml`, or a GitLab `include` of a
   project called `paulsha-conventions`, `arc-conventions`, or like an installed
-  distribution; other `*-conventions` projects are ignored. Another installed
-  distribution is run through its own launcher; conflicting, unclear (such as an
-  include path with a CI variable), or uninstalled sources are errors. A
-  declaration of another distribution never causes a download. One download needs no
-  option: `policy-preflight` run directly fetches its own distribution's full SHA when
-  the repository's policy-check workflow pins one. The skill and the deployed launcher
-  do not.
+  distribution; other `*-conventions` projects are ignored. The host counts too when a
+  GitLab `component` or `remote` spells it out. Another installed distribution is run
+  through its own launcher; conflicting, unclear (such as an include path with a CI
+  variable), or uninstalled sources are errors. A declaration of another distribution
+  never causes a download. One download needs no option: `policy-preflight` run
+  directly fetches its own distribution's full SHA when the repository's policy-check
+  workflow pins one. The skill and the deployed launcher do not.
+- An editable or local-directory install of `policy-check` (`pip install -e .`) is not
+  a release, whatever version it reports. Only a repository with
+  `conventions_engine.mode: pip` uses it, and its artifact is labelled as such.
 - Every run prints one `selection:` line with the source, exact version, artifact
   (installed bundle, source checkout, cache, or pip), and why each was chosen.
+  Engines from 1.0.20 on also print one `revision:` line with the commit that is
+  checked. Commit before you run: uncommitted changes are in the files that rules and
+  steps read but not in the PR diff, and the `revision:` line then says so.
 
 A repository that has not adopted conventions can be checked without adding any
 file to it. Point `--repo` at its root; a subdirectory is refused:
@@ -443,8 +456,11 @@ When GitHub metadata is available, online mode can load it directly:
 policy-preflight --repo . --pr 46
 ```
 
+The PR must belong to this repository and its head commit must be in the local HEAD;
+otherwise preflight says which is wrong and exits 2 (engines from 1.0.20 on).
+
 Offline mode disables network-capable **engine resolver** operations and accepts
-only a matching installed distribution or a verified exact-SHA cache artifact;
+only a matching installed release or a verified exact-SHA cache artifact;
 otherwise it fails and names the missing source and version.
 PR metadata must be supplied manually. Repository-owned commands still execute
 under the repository's authority and may have their own network behavior:
@@ -597,7 +613,7 @@ a private repository its token may not be allowed to; it then uses the snapshot,
 report header says so. The full verdict is printed to the job log as well as the Step
 Summary, and each failed rule becomes an annotation.
 
-**GitLab merge_request gate (pip mode)** — the downstream `.project-policy.yml` declares pip mode so R-23 validates the "installed package version" against `policy_version` in lockstep; the GitLab merge-request pipeline loads MR context from `CI_MERGE_REQUEST_*`, and R-12 is marked NA on the GitLab path:
+**GitLab merge_request gate (pip mode)** — the downstream `.project-policy.yml` declares pip mode so R-23 validates the "installed package version" against `policy_version` in lockstep; the GitLab merge-request pipeline loads MR context from `CI_MERGE_REQUEST_*`, and R-12 is marked NA on the GitLab path. In a merged results pipeline, the rules that compare with the base judge only the merge request's own changes. The manifest:
 
 ```yaml
 # .project-policy.yml
@@ -639,8 +655,9 @@ options:
   --pr-base-ref PR_BASE_REF
   --pr-head-ref PR_HEAD_REF
   --repo-visibility {public,private,internal,unknown}
-  --worktree            Local hooks: judge all changes since the base branch,
-                        including uncommitted and untracked files
+  --worktree            Local hooks: R-09, R-18 and R-21 also judge
+                        uncommitted and untracked changes since the base
+                        branch
   --only ONLY           Comma-separated rule IDs (e.g. R-01,R-09)
   --project-config PATH
                         Manifest for a repository that has none of its own
@@ -832,8 +849,8 @@ python3 -m policy_check.publish_audit --repo audit.git --github OWNER/REPO --max
 allow list 內的路徑）、commit 與 tag 的身分和訊息，並透過 `gh` 讀 issue、PR、
 review 與 commit 留言、release notes 和 Actions 日誌。每個範圍各印一列涵蓋狀態：
 scanned、partially scanned 或 NOT scanned，並附原因。exit code 0 表示沒有命中，且要求的
-範圍都已掃完；1 表示有命中；2 表示涵蓋不完整或用法錯誤。命中內容一律不印出。編輯紀錄無法
-透過 API 讀取，須在網頁上人工檢查。
+範圍都已掃完；1 表示有命中；2 表示涵蓋不完整或用法錯誤。命中內容一律不印出。報告最後列出
+本工具一律不讀的部分，例如編輯紀錄、PR 分支名稱、Actions run 標題與 Git LFS 物件，須人工檢查。
 
 > `policy_check.publish_audit` 是唯讀 ops 工具，**非 R-xx gate 規則**。它沿用該 repo 自己的
 > `secret_scan` 設定；bare clone 會從 `HEAD` 讀取，也可用 `--config` 指定。
@@ -853,7 +870,8 @@ refs/paths/symbols/coverage/langs/provision primitive 組織），並包成可�
 獨立 composite action（`.github/actions/doc-drift/`，詳見其 [README](.github/actions/doc-drift/README.md)）。
 不要求目標 repo 採用 `.project-policy.yml`；symbol 抽取改用 universal-ctags 的 scoped identity
 `(language, kind, scope, name)` 差集，支援 **Python / bash / C / C++**，消除原本 Python-only 與同名 fail-open 兩個限制。
-Action 提供 `doc-drift` 與 `moc` 兩 mode，自理 base/head SHA 供給（shallow checkout 下不前置失敗），
+Action 提供 `doc-drift` 與 `moc` 兩 mode，自行取得 base/head SHA；checkout 須有完整歷史
+（`fetch-depth: 0`），shallow checkout 會以 exit 2 結束而不猜測，
 FAIL 以非零 exit 擋 merge、WARN advisory。
 
 > **與 lychee 的互補**：本 Action 只管 in-repo code 產物引用不懸空；外部 URL 活性／HTTP／anchor 交由 [lychee](https://github.com/lycheeverse/lychee-action)。
@@ -1043,9 +1061,12 @@ R-17、R-18）回報 `skip`，計入 `skip (not evaluated)`，不會算進 `pass
 預測 CI verdict，要預測請用下方的 preflight。報告抬頭會列出被測 revision，以及
 PR context 與 labels 的來源。
 
-agent 的 Stop hook 或 pre-commit hook 請加 `--worktree`：以 `origin` 預設分支（或
-`--pr-base-ref`）的分岔點計算變更，並納入未 commit 與未追蹤的檔案，讓 R-09、R-18、R-21
-在 commit 或 push 之前就能發現問題。PR 標題、內文與分支規則仍列為未評估，最終仍以 CI 為準。
+agent 的 Stop hook 或 pre-commit hook 請加 `--worktree`：R-09、R-18、R-21 會一併判定未
+commit 與未追蹤的檔案，在 commit 或 push 之前就能發現問題。base 是 `origin` 預設分支（或
+`--pr-base-ref`）的分岔點；clone 沒有記錄預設分支時假設為 `main`，並在報告抬頭註明。已
+`git add` 的版本與工作樹不同時，R-21 兩份都讀，前者以 `index <路徑>` 回報；R-09、R-18 只看
+工作樹，所以還沒 `git add` 的 changelog fragment 也算數。R-22、R-24 不判定未 commit 的變更，
+會以 WARN 註明。PR 標題、內文與分支規則仍列為未評估，最終仍以 CI 為準。
 
 #### 2. 本地／離線 Preflight
 
@@ -1078,7 +1099,8 @@ scripts/install-preflight-skill.sh --replace
 Skill 直接把相鄰的 `paulsha-conventions` checkout 當作經驗證 source engine，
 不執行 GitHub Actions workflow（只讀取其中的引擎引用），未加 `--fetch-engine`
 時也不 clone/fetch engine。目標 repo 的 `policy_version` 必須與已部署的
-conventions checkout 一致，不一致即失敗，不改用其他引擎。Skill-driven 完整
+conventions checkout 一致，不一致即失敗，不改用其他引擎。Skill 檢查執行時所在的
+repo，拒絕 `--repo`、`--engine-source` 與 `--installed-manifest`。Skill-driven 完整
 執行要求明確宣告 `.project-policy.yml.preflight.steps`；只有刻意縮成 policy-only
 時才使用 `--policy-only`。
 
@@ -1107,13 +1129,19 @@ policy-preflight \
 - 來源由 `conventions_engine.repo`、workflow 對
   `.github/workflows/reusable-policy-check.yml` 的引用，或 GitLab `include` 的專案
   （名稱為 `paulsha-conventions`、`arc-conventions` 或與已安裝的 distribution 同名）
-  識別；其他 `*-conventions` 專案不列入。來源是另一個已安裝的 distribution 時，交由
+  識別；其他 `*-conventions` 專案不列入。GitLab `component` 或 `remote` 寫明 host 時，
+  host 也必須相符。來源是另一個已安裝的 distribution 時，交由
   它自己的 launcher 執行；宣告互相衝突、無法判定（例如 include 路徑含 CI 變數）或未
   安裝時報錯。宣告另一個 distribution 不會觸發下載。唯一不需選項的下載：直接執行
   `policy-preflight`，而 repo 的 policy-check workflow 以完整 SHA pin 住同一個
   distribution 時，會取得該 SHA；skill 與已部署的 launcher 不會。
+- 以 editable 或本機目錄安裝的 `policy-check`（`pip install -e .`）不論回報什麼版本都
+  不是 release，只有宣告 `conventions_engine.mode: pip` 的 repo 會使用，artifact 也會
+  如實標示。
 - 每次執行印一行 `selection:`，列出來源、精確版本、artifact（installed bundle、
-  source checkout、cache 或 pip）與各自的選擇依據。
+  source checkout、cache 或 pip）與各自的選擇依據；1.0.20 起的引擎另印一行
+  `revision:` 列出受檢的 commit。請先 commit 再執行：未 commit 的變更在規則與 step
+  讀取的檔案中，卻不在 PR diff 內，此時 `revision:` 會註明。
 
 尚未導入 conventions 的 repo 也能檢查，不需在其中加入任何檔案。`--repo` 須指向
 repo 根目錄，子目錄會被拒絕：
@@ -1139,8 +1167,10 @@ policy-preflight --repo . --conventions-version X.Y.Z \
 policy-preflight --repo . --pr 46
 ```
 
+該 PR 必須屬於本 repo，且本地 HEAD 必須包含 PR 的 head commit，否則說明原因並回 exit 2（引擎 1.0.20 起）。
+
 離線模式只禁止 preflight 的 **engine resolver** 執行可連網操作，並只接受
-版本相符的 installed distribution 或通過驗證的 exact-SHA cache，缺漏時失敗並指出
+版本相符的 installed release 或通過驗證的 exact-SHA cache，缺漏時失敗並指出
 來源與版本；PR metadata 必須由手動參數／檔案提供。Repo-owned commands 仍受該 repo 自身 authority
 管轄，可能另有自己的網路行為：
 
@@ -1270,7 +1300,7 @@ Workflow 會自動：
 
 ##### GitLab merge_request gate（pip mode）
 
-下游 repo 的 `.project-policy.yml` 需顯式宣告 pip mode，讓 R-23 改驗「已安裝套件版號」與 `policy_version` lockstep；GitLab merge request pipeline 亦會自 `CI_MERGE_REQUEST_*` 載入 MR context，R-12 在 GitLab 路徑標示為 NA。
+下游 repo 的 `.project-policy.yml` 需顯式宣告 pip mode，讓 R-23 改驗「已安裝套件版號」與 `policy_version` lockstep；GitLab merge request pipeline 亦會自 `CI_MERGE_REQUEST_*` 載入 MR context，R-12 在 GitLab 路徑標示為 NA。在 merged results pipeline 中，與 base 比較的規則只判定該 MR 自己的變更。
 
 ```yaml
 # .project-policy.yml

@@ -16,7 +16,8 @@ if [[ -z "$BASE_SHA" ]]; then
 fi
 
 MODE="${DOC_DRIFT_MODE:-doc-drift}"
-ARGS=(--mode "$MODE" --repo "${GITHUB_WORKSPACE:-.}" --base "$BASE_SHA" --head "$HEAD_SHA")
+REPO="$(cd -- "${GITHUB_WORKSPACE:-.}" && pwd)"
+ARGS=(--mode "$MODE" --repo "$REPO" --base "$BASE_SHA" --head "$HEAD_SHA")
 if [[ "$MODE" == "moc" ]]; then
   ARGS+=(--map "${DOC_DRIFT_MAP:-docs/MOC.md}")
   if [[ -n "${DOC_DRIFT_GOVERNED_PREFIX:-}" ]]; then
@@ -29,4 +30,7 @@ if [[ "$MODE" == "moc" ]]; then
 fi
 
 PY=python3; command -v python3 >/dev/null || PY=python
+# python -m 會先從 cwd 載入模組；cwd 若是受檢 repo，就可能執行它自己的 policy_check。
+# 不用 -P：這裡用的是 runner 自帶的 Python，3.11 之前沒有這個選項。
+cd -- "$ENGINE_ROOT"
 exec "$PY" -m policy_check.doc_drift "${ARGS[@]}"

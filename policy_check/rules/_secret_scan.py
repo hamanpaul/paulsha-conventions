@@ -10,14 +10,21 @@ from fnmatch import fnmatch
 from pathlib import Path, PurePosixPath
 from typing import IO, Iterable, Iterator, NamedTuple
 
+from policy_check.rules._git import GitScanError, git_call, git_output
 from policy_check.rules._secret_scan_config import resolve_markers
 
 # 結構偵測器（恆開，寫死在 code）：個人絕對路徑、私鑰。
 # IGNORECASE：大寫 username 與大寫根目錄也須命中。
 _STRUCTURAL = re.compile(r"/home/[a-z_][a-z0-9_-]*/", re.IGNORECASE)
 _PRIVATE_KEY = re.compile(r"-----BEGIN [A-Z ]*PRIVATE KEY-----")
-_AWS_ACCESS_KEY = re.compile(r"\b(?:AKIA|ASIA|A3T|AIDA|AGPA)[A-Z0-9]{16}\b")
-_GITHUB_TOKEN = re.compile(r"\b(?:gh[pousr]_[A-Za-z0-9_]{20,}|github_pat_[A-Za-z0-9_]{20,})\b")
+# 只有兩側都是 ASCII 英數字才算在同一個字裡：中文字也是 \w，用 \b 會漏掉緊貼中文的 token，
+# 以及緊貼英數字的中文 marker。
+_START = r"(?:(?<![A-Za-z0-9_])|(?![A-Za-z0-9_]))"
+_END = r"(?:(?![A-Za-z0-9_])|(?<![A-Za-z0-9_]))"
+_AWS_ACCESS_KEY = re.compile(rf"{_START}(?:AKIA|ASIA|A3T|AIDA|AGPA)[A-Z0-9]{{16}}{_END}")
+_GITHUB_TOKEN = re.compile(
+    rf"{_START}(?:gh[pousr]_[A-Za-z0-9_]{{20,}}|github_pat_[A-Za-z0-9_]{{20,}}){_END}"
+)
 _SIGN_OFF = re.compile(r"\s*[A-Za-z][A-Za-z-]*-by:\s", re.IGNORECASE)
 
 CONTENT_DETECTORS = ("structural", "credential", "marker")
@@ -39,17 +46,13 @@ _ABSENT = b"000000"
 _GITLINK = b"160000"
 
 
-class GitScanError(Exception):
-    """git 無法提供掃描所需的內容；呼叫端必須回報未評估，不得當成沒有命中。"""
-
-
 def _build_marker_res(tokens: set[str]) -> tuple[re.Pattern[str], re.Pattern[str]]:
     """由 config-driven 的 marker tokens 組成不分大小寫的 (內容, 身分) regex。"""
     if not tokens:
         never = re.compile(r"(?!)")
         return never, never
     alt = "|".join(re.escape(t) for t in sorted(tokens))
-    word = rf"\b(?:{alt})\b"
+    word = rf"{_START}(?:{alt}){_END}"
     # 帳號常以底線接上公司代號（``user_company``），而底線是 \w，字界擋不出來。
     joined = rf"(?<![A-Za-z0-9])(?:{alt})(?![A-Za-z0-9])"
     return re.compile(word, re.IGNORECASE), re.compile(f"{word}|{joined}", re.IGNORECASE)
@@ -142,6 +145,8 @@ class SecretScanner:
         for hit in self.scan_lines(lines, self._identity_re):
             signed = hit.detector == "marker" and _SIGN_OFF.match(lines[hit.line - 1])
             found.append((f"message:{hit.line}", "identity" if signed else hit.detector))
+        for tag in _merged_tags(raw):
+            found += [(f"mergetag {place}", detector) for place, detector in self.scan_metadata(tag)]
         return found
 
     def redact(self, name: str) -> str:
@@ -151,19 +156,6 @@ class SecretScanner:
             name = pattern.sub("***", name)
         # 檔名可含換行或非 UTF-8 位元組。
         return "".join(c if c.isprintable() else ascii(c)[1:-1] for c in name)
-
-
-def git_argv(root: Path, *args: str) -> list[str]:
-    # refs/replace 會讓 git 回報被替換過的物件，而 push 出去的是原始物件。
-    return ["git", "--no-replace-objects", "-C", str(root), *args]
-
-
-def git_output(root: Path, *args: str) -> bytes:
-    try:
-        result = subprocess.run(git_argv(root, *args), capture_output=True, check=True)
-    except (OSError, subprocess.CalledProcessError) as exc:
-        raise GitScanError(f"git {args[0]} failed") from exc
-    return result.stdout
 
 
 def list_commits(root: Path, *revisions: str) -> list[str]:
@@ -187,7 +179,7 @@ class ObjectReader:
 
     def __init__(self, root: Path):
         self._proc = subprocess.Popen(
-            git_argv(root, "cat-file", "--batch"),
+            **git_call(root, "cat-file", "--batch"),
             stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
         )
 
@@ -241,6 +233,13 @@ def parse_metadata(raw: bytes) -> tuple[list[Identity], str]:
     return identities, message.decode("utf-8", "replace")
 
 
+def _merged_tags(raw: bytes) -> Iterator[bytes]:
+    """合併簽章 tag 時，git 把整個 tag 物件以續行（行首多一個空白）嵌進 merge commit。"""
+    for field in re.split(rb"\n(?! )", raw.partition(b"\n\n")[0]):
+        if field.startswith(b"mergetag "):
+            yield field.removeprefix(b"mergetag ").replace(b"\n ", b"\n")
+
+
 class FileVersion(NamedTuple):
     path: str
     blob: str | None            # None：這個 commit 刪除了該檔，或它是 submodule
@@ -272,7 +271,7 @@ def iter_file_versions(
         listing.write("".join(f"{commit}\n" for commit in commits).encode("ascii"))
         listing.seek(0)
         proc = subprocess.Popen(
-            git_argv(
+            **git_call(
                 root, "diff-tree", "--stdin", "--root", "-r", "-c", "--raw", "-z",
                 "--no-renames", "--no-abbrev",
             ),
@@ -311,6 +310,17 @@ def iter_file_versions(
             returncode = proc.wait()
         if returncode != 0:
             raise GitScanError("git diff-tree failed")
+
+
+def iter_index_versions(root: Path) -> Iterator[tuple[str, str]]:
+    """index 內容與工作樹不同的檔案（含只在工作樹刪除的）：(路徑, index 的 blob)。"""
+    raw = git_output(
+        root, "diff", "--raw", "-z", "--no-abbrev", "--no-renames", "--relative"
+    ).split(b"\0")
+    for entry, path in zip(raw[::2], raw[1::2]):
+        mode, _worktree_mode, blob, *_rest = entry.removeprefix(b":").split(b" ")
+        if mode not in {_ABSENT, _GITLINK}:
+            yield path.decode("utf-8", "surrogateescape"), blob.decode("ascii")
 
 
 class FileFinding(NamedTuple):

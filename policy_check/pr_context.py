@@ -4,6 +4,10 @@ import os
 import subprocess
 from pathlib import Path
 
+from policy_check.rules._git import (
+    GitScanError, git_call, git_output, git_paths, untracked_files,
+)
+
 
 def load_event_payload() -> dict:
     path = os.environ.get("GITHUB_EVENT_PATH")
@@ -101,12 +105,12 @@ def changes_known(
     if rng is None:
         return False
     if head_sha and subprocess.run(
-        ["git", "-C", str(repo_root), "merge-base", "--is-ancestor", head_sha, "HEAD"],
+        **git_call(repo_root, "merge-base", "--is-ancestor", head_sha, "HEAD"),
         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False,
     ).returncode != 0:
         return False
     return subprocess.run(
-        ["git", "-C", str(repo_root), "diff", "--quiet", rng],
+        **git_call(repo_root, "diff", "--quiet", rng),
         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False,
     ).returncode in (0, 1)
 
@@ -114,71 +118,66 @@ def changes_known(
 def changed_files(
     base_ref: str | None, repo_root: Path, base_sha: str | None = None
 ) -> list[str]:
+    """PR 變更的檔案，路徑相對於 `repo_root`；它是子目錄時只含該目錄下的檔案。"""
     rng = _diff_range(base_ref, base_sha)
     if rng is None:
         return []
-    cmd = ["git", "-C", str(repo_root), "diff", "--name-only", rng]
     try:
-        out = subprocess.check_output(cmd, text=True, stderr=subprocess.DEVNULL)
-    except subprocess.CalledProcessError:
+        return git_paths(repo_root, "diff", "--name-only", "--relative", rng)
+    except GitScanError:
         return []
-    return [l.strip() for l in out.splitlines() if l.strip()]
 
 
-def default_base(repo_root: Path) -> str:
-    """origin 的預設分支名；clone 沒有記錄時用 main。"""
-    result = subprocess.run(
-        ["git", "-C", str(repo_root), "symbolic-ref", "--quiet", "--short",
-         "refs/remotes/origin/HEAD"],
-        capture_output=True, text=True, check=False,
-    )
-    return result.stdout.strip().removeprefix("origin/") or "main"
+def default_base(repo_root: Path) -> str | None:
+    """origin 的預設分支名；clone 沒有記錄時為 None。"""
+    try:
+        ref = git_output(
+            repo_root, "symbolic-ref", "--quiet", "--short", "refs/remotes/origin/HEAD"
+        )
+    except GitScanError:
+        return None
+    return ref.decode("utf-8", "replace").strip().removeprefix("origin/") or None
 
 
 def worktree_changes(base_ref: str, repo_root: Path) -> list[str] | None:
     """相對 `origin/<base_ref>` 分岔點的變更，含未 commit 與未追蹤檔；算不出來回 None。"""
-    def _lines(*args: str) -> list[str]:
-        out = subprocess.check_output(
-            ["git", "-C", str(repo_root), *args], text=True, stderr=subprocess.DEVNULL
-        )
-        return [line.strip() for line in out.splitlines() if line.strip()]
-
     try:
-        fork = _lines("merge-base", f"origin/{base_ref}", "HEAD")[0]
-        changed = _lines("diff", "--name-only", fork)
-        untracked = _lines("ls-files", "--others", "--exclude-standard", "--full-name")
-    except (OSError, IndexError, subprocess.CalledProcessError):
+        fork = git_output(repo_root, "merge-base", f"origin/{base_ref}", "HEAD")
+        changed = git_paths(
+            repo_root, "diff", "--name-only", "--relative", fork.decode("ascii").strip()
+        )
+        return sorted({*changed, *untracked_files(repo_root)})
+    except GitScanError:
         return None
-    return sorted({*changed, *untracked})
+
+
+def has_uncommitted_changes(repo_root: Path) -> bool:
+    """工作樹是否有未 commit 的變更；git 答不出來時視為有。"""
+    try:
+        # reusable workflow 把引擎 checkout 在 .policy-engine，那不是被測 repo 的變更。
+        return bool(git_output(
+            repo_root, "status", "--porcelain", "--untracked-files=normal",
+            "--", ".", ":(exclude).policy-engine",
+        ))
+    except GitScanError:
+        return True
 
 
 def tested_revision(repo_root: Path) -> str:
     """被測 revision；工作樹有未提交變更時註明，避免把結果誤認成該 commit 的結果。"""
-    def _git(*args: str) -> str | None:
-        try:
-            return subprocess.check_output(
-                ["git", "-C", str(repo_root), *args],
-                text=True, stderr=subprocess.DEVNULL,
-            ).strip()
-        except (OSError, subprocess.CalledProcessError):
-            return None
-
-    head = _git("rev-parse", "HEAD")
-    if not head:
+    try:
+        head = git_output(repo_root, "rev-parse", "HEAD").decode("ascii").strip()
+    except GitScanError:
         return "unknown (not a git commit)"
-    # reusable workflow 把引擎 checkout 在 .policy-engine，那不是被測 repo 的變更。
-    changes = _git("status", "--porcelain", "--", ".", ":(exclude).policy-engine")
-    return f"{head} + uncommitted changes" if changes else head
+    return f"{head} + uncommitted changes" if has_uncommitted_changes(repo_root) else head
 
 
 def latest_tag(repo_root: Path) -> str | None:
     try:
-        return subprocess.check_output(
-            ["git", "-C", str(repo_root), "describe", "--tags", "--abbrev=0"],
-            text=True, stderr=subprocess.DEVNULL,
-        ).strip() or None
-    except subprocess.CalledProcessError:
+        tag = git_output(repo_root, "describe", "--tags", "--abbrev=0")
+    except GitScanError:
         return None
+    return tag.decode("utf-8", "replace").strip() or None
 
 
 def gitlab_pr_meta() -> dict:
@@ -203,7 +202,11 @@ def gitlab_pr_meta() -> dict:
         "pr_labels": labels,
         "pr_base_ref": _env("CI_MERGE_REQUEST_TARGET_BRANCH_NAME"),
         "pr_head_ref": _env("CI_MERGE_REQUEST_SOURCE_BRANCH_NAME"),
-        "pr_base_sha": _env("CI_MERGE_REQUEST_DIFF_BASE_SHA"),
+        # merged results pipeline 的 HEAD 是 target tip 與 MR 的合併結果，而且只有它提供 target
+        # 的 SHA；從分岔點比較會混入 target 上別人的變更。
+        "pr_base_sha": (
+            _env("CI_MERGE_REQUEST_TARGET_BRANCH_SHA") or _env("CI_MERGE_REQUEST_DIFF_BASE_SHA")
+        ),
         "repo_visibility": _normalize_visibility(os.environ.get("CI_PROJECT_VISIBILITY")),
         "provider": "gitlab",
         "pr_head_sha": _env("CI_MERGE_REQUEST_SOURCE_BRANCH_SHA") or _env("CI_COMMIT_SHA"),

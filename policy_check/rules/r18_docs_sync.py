@@ -29,6 +29,7 @@ class R18DocsSync:
                         "PR context is present but this checkout cannot show the PR's change "
                         "set (shallow clone, missing base, or HEAD is not the PR) — not evaluated."
                     ),
+                    unevaluated_part="PR change set",
                 )
             return not_evaluated(self.rule_id, "PR diff context")
 

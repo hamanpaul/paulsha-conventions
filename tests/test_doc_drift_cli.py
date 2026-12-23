@@ -40,3 +40,15 @@ def test_cli_pass_when_clean(tmp_path):
     subprocess.run(["git", "-C", str(tmp_path), "commit", "-aqm", "fix"], check=True, capture_output=True)
     proc = _run(tmp_path, base)
     assert proc.returncode == 0
+
+
+def test_cli_base_is_a_revision_even_when_origin_resolves_the_same_expression(tmp_path):
+    """origin/HEAD~1 在一般 clone 也解析得出來，但那不是使用者指定的 commit。"""
+    _setup(tmp_path)
+    _git(tmp_path, "commit", "-q", "--allow-empty", "-m", "later")
+    _git(tmp_path, "update-ref", "refs/remotes/origin/main", "HEAD")
+    _git(tmp_path, "symbolic-ref", "refs/remotes/origin/HEAD", "refs/remotes/origin/main")
+    _git(tmp_path, "reset", "-q", "--hard", "HEAD~1")
+    proc = _run(tmp_path, "HEAD~1")
+    assert proc.returncode == 1
+    assert "legacy_init" in proc.stdout

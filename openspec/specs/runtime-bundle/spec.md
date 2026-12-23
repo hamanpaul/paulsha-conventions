@@ -89,7 +89,7 @@ MUST FAIL，不得改用 cache。
 ### Requirement: 其他 distribution 必須由自己的 launcher 執行
 Target 的來源不是本 launcher 所屬 distribution 時，selector MUST NOT 以本身的 release
 代替。它 SHALL 在 runtime root 同層、`XDG_DATA_HOME` 與 `~/.local/share` 尋找
-`distribution.engine_repo` 與 `repository` 皆等於該來源的 runtime，並執行該 runtime
+`distribution.engine_repo` 與 `repository` 皆等於該來源（來源寫明 host 時含 host）的 runtime，並執行該 runtime
 自己的 launcher，由其以自己的 anchor 驗證；本 manager 的 expected repository MUST NOT
 因此放寬。候選 MUST 具備安裝結果（`current` 指向自身 `releases/` 內具 `VERIFIED` 的
 release），且位於目標 repo 或任何 git work tree（以 git 管理的 HOME 除外）內者

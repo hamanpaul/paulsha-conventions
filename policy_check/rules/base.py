@@ -62,6 +62,8 @@ class RuleContext:
     pr_body_truncated: bool = False                # provider 只給了內文的前段
     # False：base 未知或 diff 算不出來，此時 changed_files 的空值不代表「沒有變動」。
     changes_known: bool = True
+    # --worktree 且工作樹有未 commit 的變更；只看 commit 的規則須回報這部分未評估。
+    uncommitted: bool = False
     pr_head_sha: Optional[str] = None              # PR head commit（event 提供時）
     pr_base_sha: Optional[str] = None              # diff base commit（provider 提供時）
     context_source: str = "none"                   # PR context 的來源，供報告呈現

@@ -1,18 +1,18 @@
 from __future__ import annotations
 
 import os
-import subprocess
 from pathlib import Path
 from typing import Iterator
 
+from policy_check.rules._git import GitScanError, git_output, git_paths, untracked_files
 from policy_check.rules._secret_scan import (
     CONTENT_DETECTORS,
     FileHistoryScan,
-    GitScanError,
+    FileVersion,
     ObjectReader,
     SecretScanner,
-    git_output,
     iter_file_versions,
+    iter_index_versions,
     list_commits,
     shallow_boundary,
 )
@@ -47,26 +47,16 @@ def _visibility_status(visibility: str, detector: str) -> Status:
     return Status.FAIL
 
 
-def _git_tracked_files(root: Path) -> list[str] | None:
-    try:
-        result = subprocess.run(
-            ["git", "-C", str(root), "ls-files", "-z"],
-            capture_output=True, check=True,
-        )
-    except (subprocess.CalledProcessError, FileNotFoundError):
-        return None
-    names = result.stdout.decode("utf-8", "surrogateescape")
-    return [name for name in names.split("\0") if name] or None
-
-
 def _iter_files(
-    root: Path, scanner: SecretScanner, changed: list[str]
+    root: Path, scanner: SecretScanner, untracked: list[str]
 ) -> Iterator[tuple[str, bytes]]:
-    tracked = _git_tracked_files(root)
-    if tracked is None:
+    try:
+        tracked = git_paths(root, "ls-files")
+    except GitScanError:
+        tracked = []
+    if not tracked:
         tracked = [p.relative_to(root).as_posix() for p in root.rglob("*")]
-    # --worktree 的變更集含尚未 git add 的新檔，那正是 commit 前最後能攔下的時機。
-    for rel in dict.fromkeys([*tracked, *changed]):
+    for rel in dict.fromkeys([*tracked, *untracked]):
         path = root / rel
         if scanner.skips(rel):
             continue
@@ -99,6 +89,39 @@ class _Findings:
         return ", ".join(f"{name}:{count}" for name, count in self.counts.items())
 
 
+def _scan_index(root: Path, scanner: SecretScanner, findings: _Findings) -> int:
+    """index 與工作樹內容不同的檔案：commit 帶走的是 index 版本。回傳未讀的 binary 數。"""
+    unread = 0
+    with ObjectReader(root) as objects:
+        for rel, blob in iter_index_versions(root):
+            if scanner.skips(rel):
+                continue
+            hits = scanner.scan_bytes(objects.read(blob)[1])
+            unread += hits is None
+            for hit in hits or ():
+                findings.add(f"index {scanner.redact(rel)}:{hit.line}", hit.detector)
+    return unread
+
+
+def _scan_new_names(
+    root: Path, scanner: SecretScanner, untracked: list[str], findings: _Findings
+) -> None:
+    """尚未 commit 的新檔名，判定與 commit 之後相同（搬移目錄不算新名稱）。"""
+    staged = ("--cached", "--no-renames", "--name-only", "--relative")
+    added = [*untracked, *git_paths(root, "diff", *staged, "--diff-filter=A")]
+    removed = {
+        *git_paths(root, "ls-files", "--deleted"),
+        *git_paths(root, "diff", *staged, "--diff-filter=D"),
+    }.difference(added)
+    files = [
+        FileVersion(path, blob=None, previous=(), added=new, merged=False)
+        for new, paths in ((True, added), (False, removed)) for path in paths
+    ]
+    with ObjectReader(root) as objects:
+        for hit in FileHistoryScan(root, objects, scanner).run([("", files)]):
+            findings.add(hit.place, hit.detector)
+
+
 def _resolve_commit(root: Path, revision: str) -> str | None:
     try:
         return git_output(
@@ -120,6 +143,12 @@ def _pr_commits(ctx: RuleContext) -> tuple[list[str], str, str]:
     base = _resolve_commit(root, wanted)
     if base is None:
         raise GitScanError("the PR base commit is not in this clone")
+    if ctx.pr_head_ref and not ctx.pr_head_sha:
+        named = _resolve_commit(root, f"refs/heads/{ctx.pr_head_ref}") or _resolve_commit(
+            root, f"refs/remotes/origin/{ctx.pr_head_ref}"
+        )
+        if named and list_commits(root, named, "^HEAD"):
+            raise GitScanError("HEAD does not contain the PR head branch; check it out first")
     # CI checkout 的 HEAD 是平台合成的 merge commit，不屬於 PR；有 event 給的 head 就用它。
     head = _resolve_commit(root, ctx.pr_head_sha or "HEAD")
     if not head:
@@ -176,7 +205,22 @@ class R21SecretScan:
 
         tree = _Findings(CONTENT_DETECTORS)
         unread = 0
-        for rel, content in _iter_files(ctx.repo_root, scanner, ctx.changed_files):
+        floor = Status.PASS
+        gaps = []
+        note = ""
+        untracked: list[str] = []
+        if ctx.uncommitted:
+            try:
+                untracked = untracked_files(ctx.repo_root)
+                unread += _scan_index(ctx.repo_root, scanner, tree)
+                _scan_new_names(ctx.repo_root, scanner, untracked, tree)
+            except GitScanError as exc:
+                floor = Status.WARN
+                gaps.append("uncommitted changes")
+                note = f" Uncommitted changes NOT evaluated: {exc}."
+        if any(line.startswith("index ") for line in tree.lines):
+            note += " `index` is the staged copy of a file: `git add` the corrected one."
+        for rel, content in _iter_files(ctx.repo_root, scanner, untracked):
             hits = scanner.scan_bytes(content)
             unread += hits is None
             for hit in hits or ():
@@ -185,8 +229,6 @@ class R21SecretScan:
         # 雇主身分（含 commit 訊息裡的署名）在私有的非 shareable repo 是正常狀態，不回報。
         identities = tier == "shareable" or visibility in {"public", "unknown"}
         history = _Findings((*CONTENT_DETECTORS, "identity"))
-        floor = Status.PASS
-        gap = None
         if ctx.has_pr_context:
             try:
                 commits, base, head = _pr_commits(ctx)
@@ -196,16 +238,17 @@ class R21SecretScan:
                     scope += f" {skipped} binary file version(s) in PR commits not read."
             except GitScanError as exc:
                 floor = Status.WARN
-                gap = "PR commit range"
+                gaps.append("PR commit range")
                 scope = (
                     f"PR commit range NOT evaluated: {exc}; content added and later deleted "
                     "inside this PR would be missed. Fetch the full history (fetch-depth: 0)."
                 )
         else:
-            gap = "PR commit range"
+            gaps.append("PR commit range")
             scope = "PR commit range not evaluated (no PR context)."
         if unread:
             scope += f" {unread} tracked binary file(s) not read."
+        scope += note
 
         terms = f"tier={tier!r}, visibility={visibility!r}"
         if not tree and not history:
@@ -213,7 +256,7 @@ class R21SecretScan:
                 rule_id=self.rule_id,
                 status=floor,
                 message=f"No R-21 confidentiality hits under {terms}. {scope}",
-                unevaluated_part=gap,
+                unevaluated_part=", ".join(gaps) or None,
             )
 
         status = floor
@@ -235,5 +278,5 @@ class R21SecretScan:
             status=status,
             message=message,
             detail="\n".join(tree.lines + history.lines),
-            unevaluated_part=gap,
+            unevaluated_part=", ".join(gaps) or None,
         )

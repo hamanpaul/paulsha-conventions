@@ -86,7 +86,8 @@ def test_offline_does_not_touch_unreachable_remote(monkeypatch, tmp_path):
         }
 
         monkeypatch.setattr(preflight, "_self_engine", lambda *_a: None)
-        monkeypatch.setattr(preflight, "_installed_engine", lambda: ("1.0.15", "1.0.15"))
+        installed = preflight.InstalledEngine("1.0.15", "1.0.15", release=True)
+        monkeypatch.setattr(preflight, "_installed_engine", lambda: installed)
         monkeypatch.setattr(preflight, "_verify_cache", lambda *_a: None)
         monkeypatch.setattr(
             preflight,

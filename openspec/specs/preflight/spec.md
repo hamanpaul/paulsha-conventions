@@ -13,7 +13,11 @@ engine resolution、offline fail-closed 與整體 verdict 契約。
 
 #### Scenario: GitHub PR context 由 gh 取得
 - **WHEN** 使用者傳入 `--pr <number-or-url>`
-- **THEN** preflight 以 `gh pr view` 取得 title、body、labels、base 與 head，並取得 repository visibility
+- **THEN** preflight 以 `gh pr view` 取得 title、body、labels、base、head 與 head commit，並取得 repository visibility
+
+#### Scenario: checkout 不是該 PR 的內容
+- **WHEN** 本地 HEAD 不包含 PR 的 head commit，或 `--pr` 的 URL 屬於其他 repository
+- **THEN** preflight 回傳 exit 2 並說明原因；前者列出兩個 SHA
 
 #### Scenario: PR mode 不混用手動 authority
 - **WHEN** `--pr` 與任一手動 PR context 參數同時出現
@@ -108,8 +112,13 @@ source cache MUST 以 `engine repo + full SHA` 為 immutable key，並包含帶 
 與 clean worktree（包含 ignored/untracked artifact）。Online 缺 cache時 MAY
 fetch exact SHA；MUST NOT fallback。
 
+以 editable 或本機目錄安裝的 `policy-check`（PEP 610 `direct_url.json` 含 `dir_info`）
+MUST NOT 視為已安裝的 release，不得滿足 `--conventions-version`、`--fetch-engine` 或
+offline fallback。`conventions_engine.mode: pip` SHALL 接受它，且 artifact MUST 標示該
+安裝方式。
+
 `--offline` MUST 禁止 `gh`、`git fetch`、`git clone` 或其他 network resolver；
-只接受 matching installed distribution、self engine，或驗證通過的 exact-SHA
+只接受 matching installed release、self engine，或驗證通過的 exact-SHA
 cache。缺 artifact 時 MUST 明示 repo/SHA/version 並 exit 1。
 
 `--fetch-engine` SHALL 只在所選版本未安裝時，把來源 remote 的 tag `vX.Y.Z` 解析為
@@ -133,7 +142,7 @@ cache artifact 時，未搶先者 MUST 驗證並使用已存在的 artifact，�
 - **THEN** resolver 不將它視為 cache hit
 
 #### Scenario: offline artifact 缺失
-- **WHEN** offline 模式沒有 matching installed distribution 或 verified cache
+- **WHEN** offline 模式沒有 matching installed release 或 verified cache
 - **THEN** engine gate FAIL（exit 1），訊息列出缺少的 repo、SHA 與 version
 
 #### Scenario: online 只 fetch exact SHA
@@ -156,6 +165,11 @@ cache artifact 時，未搶先者 MUST 驗證並使用已存在的 artifact，�
 - **WHEN** `policy-check.yml` 以 tag pin 引擎，或其 SHA 的 `VERSION` 不等於
   `policy_version`，且使用者傳入 `--fetch-engine`
 - **THEN** resolver 使用已安裝的該版本，或該版本 tag 的已驗證 checkout
+
+#### Scenario: 直譯器裝的是 editable checkout
+- **WHEN** 所求版本 X 只有一份 metadata 為 X 的 editable `policy-check`
+- **THEN** 未給 `--fetch-engine` 時 engine gate FAIL 並說明該安裝不是 release；給了則
+  使用 tag `vX` 的已驗證 checkout
 
 #### Scenario: 所求版本已安裝
 - **WHEN** 使用者傳入 `--conventions-version`，該版本已安裝，且 workflow 以 SHA pin 引擎
@@ -186,8 +200,9 @@ preflight SHALL 以下列順序決定版本：`--conventions-version`、manifest
 `component` 或 `remote`（含多層 group）識別。Include MUST 只在專案名為
 `paulsha-conventions`、`arc-conventions` 或與執行中、已安裝的 distribution 同名時視為
 引擎來源；其他專案、註解與 block scalar 內的文字 MUST NOT 影響選擇。Repository path
-的比對 MUST 不分大小寫。逐行讀取看不到的引用（anchor、折行）MUST 由引擎以 YAML parser
-補讀並適用相同規則。
+的比對 MUST 不分大小寫；`component` 或 `remote` 寫明 host 時，host 也 MUST 相符。
+逐行讀取看不到的引用（anchor、merge key、折行）MUST 由引擎以 YAML parser 補讀並適用
+相同規則。
 
 沒有宣告時 SHALL 使用執行中 distribution 並註明。兩個以上不同來源，或引用含 CI 變數
 而無法判定時，未指定 `--conventions-source` MUST 報錯並列出證據，不得擇一；指定值為
@@ -213,6 +228,11 @@ distribution 的 host。
 - **WHEN** GitLab include 引用 `devops/coding-conventions`，或 `run: |` 內的文字含
   `uses: x/y/.github/workflows/reusable-policy-check.yml@v1`
 - **THEN** 來源選擇不受影響
+
+#### Scenario: include 指向另一 host 的相同路徑
+- **WHEN** include 為 `component: <另一 host>/<路徑>/arc-conventions/gate@X`，而已安裝的
+  distribution 只有 host 不同
+- **THEN** preflight 報錯並列出宣告的 URL，不以已安裝的 distribution 判定
 
 #### Scenario: include 路徑含 CI 變數
 - **WHEN** include 為 `project: $GROUP/arc-conventions` 且未指定來源
@@ -256,7 +276,9 @@ MUST 以明確的 CLI 選項傳給 policy engine。只檢查導入產物的 R-08
 每個 selected gate SHALL 輸出 `PASS|FAIL|SKIP`、duration（執行 gate）與 effective
 engine identity；輸出 MUST NOT 包含 token、完整 GitHub metadata、matched secret
 或 repo-owned command 的原始 stdout/stderr。各 gate 之前 MUST 印出恰好一行
-selection，包含來源、精確版本、artifact 種類與兩者的選擇依據，且不含 credential。
+selection，包含來源、精確版本、artifact 種類與兩者的選擇依據，且不含 credential；
+並 MUST 印出恰好一行 revision，包含 HEAD 的完整 SHA，worktree 有未 commit 的變更時
+MUST 說明這些變更在規則讀取的檔案中、但不在 PR diff 內，應 commit 後重跑。
 只有 engine、policy 與所有 selected repo-owned steps 全部通過時，最後一行才 SHALL
 為 `PREFLIGHT PASS`；以不同於 pin 的版本通過時 MUST 為
 `PREFLIGHT PASS (override: X; repo pins Y)`；pin 來自 `--project-config` 時 `repo pins`
@@ -287,7 +309,9 @@ The repository MUST contain and deploy the canonical `preflight-ci` agent
 skill. The skill wrapper MUST delegate to the adjacent
 `policy_check.preflight` implementation and MUST NOT execute a GitHub Actions
 workflow, clone/fetch an engine without an explicit `--fetch-engine`, or
-duplicate policy/OpenSpec/test orchestration.
+duplicate policy/OpenSpec/test orchestration. It judges the repository it runs in
+and MUST reject `--repo`, `--engine-source`, and `--installed-manifest` instead of
+silently replacing them.
 
 #### Scenario: installed skill resolves one canonical authority
 - **WHEN** the user installs `preflight-ci` from a conventions checkout

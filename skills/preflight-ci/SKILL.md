@@ -27,13 +27,17 @@ Do not copy resolver or gate logic into this skill. In developer source mode
 the wrapper delegates to the adjacent canonical checkout. In deployed mode it
 delegates to the stable runtime launcher, which selects the exact installed
 release requested by the target manifest and never falls back to `current`.
-Both accept the same options below, and both print one `selection:` line with
-the source, exact version, artifact, and the reason for each choice. Read it
-before trusting a verdict.
+Both accept the same options below, and both judge the repository they run in:
+`--repo`, `--engine-source`, and `--installed-manifest` are rejected. Both print one
+`selection:` line with the source, exact version, artifact, and the reason for each
+choice, and engines from 1.0.20 on also one `revision:` line with the commit that is
+checked. Read them before trusting a verdict.
 
 ## Workflow
 
-1. Finish code, changelog, and documentation changes.
+1. Finish and commit code, changelog, and documentation changes. Uncommitted ones are
+   in the files that rules read but not in the PR diff; if the `revision:` line
+   reports any, commit and rerun before you trust a `PREFLIGHT PASS`.
 2. Draft the exact PR title, body, labels, base, and head.
 3. Confirm the target repo declares its gates:
 
@@ -59,7 +63,7 @@ before trusting a verdict.
      --base main
    ```
 
-5. For an existing PR, run:
+5. For an existing PR of this repository, with its head commit checked out, run:
 
    ```bash
    ~/.agents/skills/preflight-ci/scripts/preflight.sh --pr <N>

@@ -9,6 +9,7 @@ from pathlib import Path
 from typing import Iterable
 
 from policy_check.doc_drift import langs
+from policy_check.rules._git import git_call
 
 Identity = tuple[str, str, str, str]  # (language, kind, scope, name)
 
@@ -43,7 +44,8 @@ def _run_ctags(target_dir: Path) -> list[str]:
     langs_arg = ",".join(sorted(langs.supported_languages()))
     try:
         proc = subprocess.run(
-            ["ctags", "--output-format=json", "--fields=+lnsSK",
+            # NONE 必須是第一個參數：受檢 repo 或使用者的 .ctags.d 可以排除整個目錄。
+            ["ctags", "--options=NONE", "--output-format=json", "--fields=+lnsSK",
              f"--languages={langs_arg}", "-R", "-f", "-", str(target_dir)],
             capture_output=True, text=True, check=False,
         )
@@ -53,6 +55,12 @@ def _run_ctags(target_dir: Path) -> list[str]:
             "universal-ctags 未安裝或不在 PATH；doc-drift 的 symbol 分析需要它"
             "（CI 安裝：apt-get install -y universal-ctags）。"
         ) from exc
+    if proc.returncode != 0:
+        # 例如不支援 JSON 的 exuberant-ctags；空輸出會被當成「沒有 symbol」。
+        raise RuntimeError(
+            f"ctags 執行失敗（exit {proc.returncode}）；doc-drift 的 symbol 分析需要支援 "
+            f"JSON 輸出的 universal-ctags：{proc.stderr.strip()[-300:]}"
+        )
     return proc.stdout.splitlines()
 
 
@@ -60,7 +68,7 @@ def symbols_at(repo_root: Path, sha: str) -> set[Identity]:
     """對某 git ref 的內容跑 ctags，回 public scoped identity 集合。"""
     with tempfile.TemporaryDirectory() as tmp:
         archive = subprocess.run(
-            ["git", "-C", str(repo_root), "archive", "--format=tar", sha],
+            **git_call(repo_root, "archive", "--format=tar", sha),
             capture_output=True, check=True,
         ).stdout
         tar_path = Path(tmp) / "tree.tar"

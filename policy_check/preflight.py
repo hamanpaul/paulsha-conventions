@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import argparse
+import contextlib
 import hashlib
 import importlib.metadata
 import json
@@ -47,6 +48,16 @@ SOURCE_ENGINE_BOOT = (
     "import runpy, sys; sys.path.insert(0, sys.argv.pop(1)); "
     "runpy.run_module('policy_check', run_name='__main__', alter_sys=True)"
 )
+# Version, PEP 610 `dir_info` and distribution of the policy-check that an isolated
+# interpreter would run, one per line.
+INSTALLED_ENGINE_PROBE = (
+    "import importlib.metadata, json; "
+    "package = importlib.metadata.distribution('policy-check'); print(package.version); "
+    "origin = json.loads(package.read_text('direct_url.json') or '{}'); "
+    "print(json.dumps(origin.get('dir_info'))); "
+    "from policy_check.identity import identity; "
+    "print(identity().engine_repo, identity().remote_base)"
+)
 
 
 class PreflightUsageError(ValueError):
@@ -81,6 +92,7 @@ class PullRequestContext:
     base: str
     head: str
     visibility: str
+    head_sha: str | None = None  # the PR's own head commit; None without --pr
 
 
 @dataclass(frozen=True)
@@ -100,6 +112,15 @@ class EngineIdentity:
     root: Path | None
     artifact: str = ""
     version: str | None = None
+
+
+@dataclass(frozen=True)
+class InstalledEngine:
+    version: str | None  # None: missing, unreadable, or another distribution's
+    description: str
+    # False: the metadata is frozen at install time, but the code is whatever the
+    # directory contains, so the version does not say what runs.
+    release: bool = False
 
 
 @dataclass(frozen=True)
@@ -324,16 +345,25 @@ def _github_context(args: argparse.Namespace, repo_root: Path) -> PullRequestCon
             "view",
             str(args.pr),
             "--json",
-            "title,body,labels,baseRefName,headRefName",
+            "title,body,labels,baseRefName,headRefName,headRefOid,url",
         ],
         cwd=repo_root,
         env=_github_cli_env(),
     )
     repo = _json_command(
-        ["gh", "repo", "view", "--json", "visibility"],
+        ["gh", "repo", "view", "--json", "visibility,url"],
         cwd=repo_root,
         env=_github_cli_env(),
     )
+    repo_url = str(repo.get("url") or "")
+    if not str(pr.get("url") or "").lower().startswith(f"{repo_url}/pull/".lower()):
+        raise PreflightUsageError(
+            f"--pr names a pull request outside {repo_url or 'this repository'}, which gh "
+            "resolves for this checkout (see `gh repo set-default`)"
+        )
+    head_sha = str(pr.get("headRefOid") or "")
+    if FULL_SHA_RE.fullmatch(head_sha) is None:
+        raise PreflightUsageError("gh PR metadata is missing the head commit")
     labels = pr.get("labels")
     if not isinstance(labels, list):
         raise PreflightUsageError("gh PR metadata is missing labels")
@@ -352,6 +382,7 @@ def _github_context(args: argparse.Namespace, repo_root: Path) -> PullRequestCon
         base=_safe_ref(pr.get("baseRefName"), field="base"),
         head=_safe_ref(pr.get("headRefName"), field="head"),
         visibility=visibility,
+        head_sha=head_sha,
     )
 
 
@@ -362,7 +393,8 @@ def _load_context(args: argparse.Namespace, repo_root: Path) -> PullRequestConte
     return context
 
 
-def _validate_git_context(repo_root: Path, context: PullRequestContext) -> None:
+def _validate_git_context(repo_root: Path, context: PullRequestContext) -> str:
+    """Check the checkout against the context; returns the revision this run judges."""
     current_branch = _run_or_error(
         ["git", "symbolic-ref", "--quiet", "--short", "HEAD"],
         cwd=repo_root,
@@ -390,6 +422,33 @@ def _validate_git_context(repo_root: Path, context: PullRequestContext) -> None:
         timeout=30,
         gate=False,
     )
+    revision = _run_or_error(
+        ["git", "rev-parse", "HEAD"], cwd=repo_root, timeout=30, gate=False
+    ).stdout.strip()
+    if context.head_sha is not None:
+        try:
+            _run_or_error(
+                ["git", "merge-base", "--is-ancestor", context.head_sha, "HEAD"],
+                cwd=repo_root,
+                gate=False,
+            )
+        except PreflightUsageError as exc:
+            raise PreflightUsageError(
+                f"PR head {context.head_sha} is not contained in the local HEAD "
+                f"{revision}; update this checkout to the pushed branch, or, if you rewrote "
+                "the branch and have not pushed it, use --pr-title and --pr-body-file"
+            ) from exc
+    if _run_or_error(
+        # Quoted, because a file name need not be UTF-8.
+        ["git", "-c", "core.quotePath=true", "status", "--porcelain", "--untracked-files=normal"],
+        cwd=repo_root,
+        gate=False,
+    ).stdout.strip():
+        revision += (
+            " + uncommitted changes, which are in the files that rules and steps read "
+            "but not in the PR diff; commit them and rerun for a verdict on one revision"
+        )
+    return revision
 
 
 def _parse_steps(config: Mapping[str, Any], repo_root: Path) -> list[PreflightStep]:
@@ -470,34 +529,34 @@ def _installed_version() -> str | None:
         return None
 
 
-def _installed_engine() -> tuple[str | None, str]:
-    """(version, description) of the installed policy-check; version is None when it
-    is missing or belongs to another distribution.
+def _installed_engine() -> InstalledEngine:
+    """The policy-check that this interpreter has installed.
 
     This process may run from a source checkout while the interpreter has another
     distribution's policy-check of the same version, so the version alone does not say
     whose code would run. Ask the interpreter exactly the way `_run_policy` starts it.
     """
-    installed = _installed_version()
-    if installed is None:
-        return None, "none"
     try:
         result = _run_command(
-            [
-                sys.executable, "-P", "-I", "-c",
-                "from policy_check.identity import identity; "
-                "print(identity().engine_repo, identity().remote_base)",
-            ],
+            [sys.executable, "-P", "-I", "-c", INSTALLED_ENGINE_PROBE],
             cwd=Path(sys.prefix),
             timeout=30,
         )
     except (OSError, UnicodeError, subprocess.TimeoutExpired):
-        return None, f"{installed} (unreadable)"
+        return InstalledEngine(None, "unreadable")
+    found = result.stdout.splitlines()
+    if not found:
+        return InstalledEngine(None, "none")
+    if len(found) != 3:
+        return InstalledEngine(None, f"{found[0]} (unreadable)")
+    version, directory, whose = found[0], json.loads(found[1]), found[2].split()
     own = _identity()
-    if result.returncode == 0 and result.stdout.split() == [own.engine_repo, own.remote_base]:
-        return installed, installed
-    whose = result.stdout.split()[0] if result.stdout.strip() else "an unknown distribution"
-    return None, f"{installed} from {whose}"
+    if whose != [own.engine_repo, own.remote_base]:
+        return InstalledEngine(None, f"{version} from {whose[0]}")
+    if directory is None:
+        return InstalledEngine(version, version, release=True)
+    kind = "editable" if directory.get("editable") else "local-directory"
+    return InstalledEngine(version, f"{version} ({kind} install, not a release)")
 
 
 def _version_matches(installed: str | None, policy_version: str) -> bool:
@@ -1040,13 +1099,14 @@ def _resolve_engine(
     if not isinstance(engine_config, dict):
         raise PreflightUsageError("conventions_engine must be a mapping")
     mode = engine_config.get("mode", "workflow")
-    installed, found = _installed_engine()
+    installed = _installed_engine()
     if mode == "pip":
-        if not _version_matches(installed, policy_version):
+        if not _version_matches(installed.version, policy_version):
             raise PreflightGateError(
                 f"installed policy-check version mismatch: need {policy_version}, "
-                f"got {found}; pass --conventions-version {policy_version} to use an "
-                "installed runtime of it, or --fetch-engine for a verified source checkout"
+                f"got {installed.description}; pass --conventions-version "
+                f"{policy_version} to use an installed runtime of it, or --fetch-engine "
+                "for a verified source checkout"
             )
         return _pip_engine(installed)
     engine_repo, sha = _workflow_pin(repo_root, config)
@@ -1063,23 +1123,24 @@ def _resolve_engine(
     cached = _verify_cache(artifact, engine_repo, sha)
     if cached is not None:
         return _workflow_engine(engine_repo, sha, cached)
-    if offline and _version_matches(installed, policy_version):
+    if offline and installed.release and _version_matches(installed.version, policy_version):
         return _pip_engine(installed)
     if offline:
         raise PreflightGateError(
-            f"offline artifact missing: repo={engine_repo} sha={sha} version={policy_version}"
+            f"offline artifact missing: repo={engine_repo} sha={sha} "
+            f"version={policy_version}; installed policy-check: {installed.description}"
         )
     checkout = _populate_cache(cache_dir, engine_repo, sha)
     return _workflow_engine(engine_repo, sha, checkout)
 
 
-def _pip_engine(installed: str | None) -> EngineIdentity:
+def _pip_engine(installed: InstalledEngine) -> EngineIdentity:
     return EngineIdentity(
         "installed",
-        f"policy-check=={installed}",
+        f"policy-check=={installed.description}",
         None,
-        artifact=f"pip policy-check=={installed}",
-        version=installed,
+        artifact=f"pip policy-check=={installed.description}",
+        version=installed.version,
     )
 
 
@@ -1105,8 +1166,8 @@ def _available_versions(engine_source: str | None, runtime_root: Path) -> list[s
     versions = set(runtime_manager.installed_versions(runtime_root))
     if engine_source:
         versions.add(_checkout_version(Path(engine_source).expanduser()) or "")
-    else:
-        versions.add(re.sub(r"\.post(\d+)$", r"-fix.\1", _installed_engine()[0] or ""))
+    elif (installed := _installed_engine()).release:
+        versions.add(re.sub(r"\.post(\d+)$", r"-fix.\1", str(installed.version)))
     return sorted(
         filter(runtime_manager.VERSION_RE.fullmatch, versions),
         key=runtime_manager._version_key,
@@ -1138,6 +1199,9 @@ def _yaml_documents(path: Path) -> list[yaml.Node | None]:
 def _yaml_mapping(node: yaml.Node | None) -> dict[str, yaml.Node]:
     if not isinstance(node, yaml.MappingNode):
         return {}
+    # Composing leaves `<<` alone. This puts merged keys before the mapping's own.
+    with contextlib.suppress(yaml.YAMLError):
+        yaml.constructor.SafeConstructor().flatten_mapping(node)
     return {
         key.value: value for key, value in node.value if isinstance(key, yaml.ScalarNode)
     }
@@ -1338,9 +1402,11 @@ def _selected_engine(
     source, version = request.source, request.version.version
     unusable = ""
     if source.own:
-        installed, _found = _installed_engine()
-        if not args.engine_source and _version_matches(installed, version):
-            return _pip_engine(installed)
+        installed = _installed_engine()
+        if not args.engine_source and _version_matches(installed.version, version):
+            if installed.release:
+                return _pip_engine(installed)
+            unusable = f"\nNot used: policy-check {installed.description}"
         if runtime_manager.release_present(request.runtime_root, version):
             runtime_manager.run_release(
                 request.runtime_root,
@@ -1350,18 +1416,20 @@ def _selected_engine(
                 args,
                 _launcher_arguments(args),
             )
-        engine, unusable = _workflow_pinned_engine(
+        engine, problem = _workflow_pinned_engine(
             args, repo_root, config, request, cache_dir
         )
         if engine is not None:
             return engine
+        if problem:
+            unusable += f"\nThe engine the repository's workflow pins was not used: {problem}"
     if not args.fetch_engine:
-        message = runtime_manager.missing_engine_message(
-            source.source, version, request.runtime_root
+        raise PreflightGateError(
+            runtime_manager.missing_engine_message(
+                source.source, version, request.runtime_root
+            )
+            + unusable
         )
-        if unusable:
-            message += f"\nThe engine the repository's workflow pins was not used: {unusable}"
-        raise PreflightGateError(message)
     return _fetched_engine(
         source.source, version, offline=args.offline, cache_dir=cache_dir
     )
@@ -1629,7 +1697,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             "policy_version": request.version.version,
         }
         context = _load_context(args, repo_root)
-        _validate_git_context(repo_root, context)
+        revision = _validate_git_context(repo_root, context)
         steps = _parse_steps(config, repo_root)
         if not args.policy_only and not steps:
             if not request.version.adopted:
@@ -1701,6 +1769,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         f" base={context.base} head={context.head}"
         f" labels={len(context.labels)} visibility={context.visibility}"
     )
+    print(f"revision: {revision}")
     print(_selection_line(request, engine))
     if engine is None:
         _gate_result("engine", "FAIL", engine_started, failure)

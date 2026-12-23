@@ -31,9 +31,9 @@
 
 ## base 供給契約
 
-Action **自理** base/head 物件供給，不依賴 caller 的 `actions/checkout` 深度：從 GitHub event 取得
-base/head 精確 SHA，委由核心 `provision.ensure_object` 確認物件存在（`git cat-file` 驗證，缺則
-`git fetch` fallback）。因此在預設 `fetch-depth: 1` 的 shallow checkout 下也能完成分析、不前置失敗。
+Action 從 GitHub event 取得 base/head 精確 SHA，委由核心 `provision.ensure_object` 確認物件存在。
+比對需要 base 與 `HEAD` 的分岔點，所以 checkout 必須有完整歷史（`fetch-depth: 0`）。預設的
+`fetch-depth: 1` 算不出分岔點，Action 會以 exit 2 結束，不會改拿別的 commit 比對。
 
 ## `uses:` 片段
 
@@ -48,7 +48,9 @@ jobs:
   doc-drift:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4        # 預設 fetch-depth: 1 即可
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
       - uses: hamanpaul/paulsha-conventions/.github/actions/doc-drift@<sha>
         # with:
         #   mode: doc-drift              # 或 moc

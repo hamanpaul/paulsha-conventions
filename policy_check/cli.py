@@ -39,8 +39,12 @@ def build_context(
     worktree = getattr(args, "worktree", False)
     if worktree and pr_meta.get("provider"):
         raise cfg.ConfigError("--worktree is for local runs and conflicts with a PR event")
+    base_note = ""
     if worktree and base_ref is None:
         base_ref = prc.default_base(repo_root)
+        if base_ref is None:
+            base_ref = "main"
+            base_note = " (assumed: this clone does not record origin's default branch)"
     base_sha = pr_meta.get("pr_base_sha")
     repo_visibility = (
         pr_meta.get("repo_visibility")
@@ -73,6 +77,7 @@ def build_context(
         repo_visibility=repo_visibility,
         changed_files=changed,
         changes_known=known,
+        uncommitted=worktree and prc.has_uncommitted_changes(repo_root),
         latest_tag=prc.latest_tag(repo_root),
         provider=pr_meta.get("provider"),
         pr_head_sha=pr_meta.get("pr_head_sha"),
@@ -80,7 +85,7 @@ def build_context(
         context_source=(
             pr_meta.get("context_source")
             if pr_meta.get("provider")
-            else f"local working tree against origin/{base_ref}" if worktree
+            else f"local working tree against origin/{base_ref}{base_note}" if worktree
             else ("command line" if cli_context else "none")
         ) or "provider metadata",
         labels_source=labels_source,
@@ -125,8 +130,8 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument(
         "--worktree",
         action="store_true",
-        help="Local hooks: judge all changes since the base branch, including "
-        "uncommitted and untracked files",
+        help="Local hooks: R-09, R-18 and R-21 also judge uncommitted and untracked "
+        "changes since the base branch",
     )
     p.add_argument("--only", default=None, help="Comma-separated rule IDs (e.g. R-01,R-09)")
     p.add_argument(
@@ -162,13 +167,15 @@ def main(argv: list[str] | None = None) -> int:
     if args.only:
         wanted = {x.strip() for x in args.only.split(",")}
         rules = [r for r in rules if r.rule_id in wanted]
+    # 規則會執行 repo 宣告的命令，可能留下檔案；抬頭描述的是執行前的工作樹。
+    header = context_lines(ctx)
     results = [r.check(ctx) for r in rules]
     family_map = {r.rule_id: families.family_of(r.rule_id) for r in rules}
     return emit(
         results,
         family_map,
         engine_version_line=engine_gate.format_report_header(gate.engine_version),
-        context_lines=context_lines(ctx),
+        context_lines=header,
     )
 
 
