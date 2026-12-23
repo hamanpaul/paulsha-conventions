@@ -10,7 +10,7 @@ from typing import Protocol, Optional
 class Status(str, Enum):
     PASS = "pass"
     FAIL = "fail"
-    SKIP = "skip"       # 豁免 label 生效
+    SKIP = "skip"       # 豁免 label 生效，或缺 context 而未評估（見 not_evaluated）
     WARN = "warn"       # 未來 MINOR 新 rule 的過渡期
 
 
@@ -21,6 +21,16 @@ class RuleResult:
     message: str
     detail: str = ""      # 供 report 展開（例 diff）
     exempt_label: Optional[str] = None
+
+    @property
+    def is_not_evaluated(self) -> bool:
+        """SKIP 但沒有豁免依據：規則根本沒被評估，不得當成通過。"""
+        return self.status == Status.SKIP and not self.exempt_label
+
+
+def not_evaluated(rule_id: str, missing: str) -> RuleResult:
+    """缺少必要 context 時的唯一回報形式：SKIP + 明確原因，絕不回 PASS。"""
+    return RuleResult(rule_id, Status.SKIP, f"{missing} absent — not evaluated.")
 
 
 @dataclass
@@ -38,6 +48,19 @@ class RuleContext:
     changed_files: list[str] = field(default_factory=list)
     latest_tag: Optional[str] = None
     provider: Optional[str] = None                 # "github" | "gitlab" | None
+    # False：base 未知或 diff 算不出來，此時 changed_files 的空值不代表「沒有變動」。
+    changes_known: bool = True
+    pr_head_sha: Optional[str] = None              # PR head commit（event 提供時）
+    pr_base_sha: Optional[str] = None              # diff base commit（provider 提供時）
+    context_source: str = "none"                   # PR context 的來源，供報告呈現
+    labels_source: str = "none"                    # labels 的來源，供報告呈現
+
+    @property
+    def has_pr_context(self) -> bool:
+        return self.provider is not None or any(
+            value is not None
+            for value in (self.pr_title, self.pr_body, self.pr_base_ref, self.pr_head_ref)
+        )
 
 
 class Rule(Protocol):

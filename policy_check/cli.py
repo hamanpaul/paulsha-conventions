@@ -12,35 +12,68 @@ from policy_check.rules.base import RuleContext
 from policy_check.report import emit
 
 
+def _first_known(*values):
+    """第一個非 None 的值；空字串是已知值，不得當成缺漏而落到下一個來源。"""
+    return next((value for value in values if value is not None), None)
+
+
 def build_context(args: argparse.Namespace) -> RuleContext:
     repo_root = Path(args.repo).resolve()
     conf = cfg.load(repo_root)
     pr_meta = prc.load_pr_meta()
-    base_ref = pr_meta.get("pr_base_ref") or args.pr_base_ref
+    base_ref = _first_known(pr_meta.get("pr_base_ref"), args.pr_base_ref)
+    base_sha = pr_meta.get("pr_base_sha")
     repo_visibility = (
         pr_meta.get("repo_visibility")
         or args.repo_visibility
         or "unknown"
     )
+    cli_context = any(
+        value is not None
+        for value in (args.pr_title, args.pr_body, args.pr_base_ref, args.pr_head_ref)
+    )
+    if pr_meta.get("pr_labels") is not None:
+        labels = pr_meta["pr_labels"]
+        labels_source = pr_meta.get("labels_source") or "provider metadata"
+    else:
+        labels = args.pr_labels.split(",") if args.pr_labels else []
+        labels_source = "command line" if args.pr_labels is not None else "none"
     return RuleContext(
         repo_root=repo_root,
         profile=conf["policy_profile"],
         policy_version=conf["policy_version"],
         config=conf,
-        pr_title=pr_meta.get("pr_title") or args.pr_title,
-        pr_body=pr_meta.get("pr_body") or args.pr_body,
-        pr_labels=(
-            pr_meta["pr_labels"]
-            if pr_meta.get("pr_labels") is not None
-            else (args.pr_labels.split(",") if args.pr_labels else [])
-        ),
+        pr_title=_first_known(pr_meta.get("pr_title"), args.pr_title),
+        pr_body=_first_known(pr_meta.get("pr_body"), args.pr_body),
+        pr_labels=labels,
         pr_base_ref=base_ref,
-        pr_head_ref=pr_meta.get("pr_head_ref") or args.pr_head_ref,
+        pr_head_ref=_first_known(pr_meta.get("pr_head_ref"), args.pr_head_ref),
         repo_visibility=repo_visibility,
-        changed_files=prc.changed_files(base_ref, repo_root, pr_meta.get("pr_base_sha")),
+        changed_files=prc.changed_files(base_ref, repo_root, base_sha),
+        changes_known=prc.changes_known(base_ref, repo_root, base_sha),
         latest_tag=prc.latest_tag(repo_root),
         provider=pr_meta.get("provider"),
+        pr_head_sha=pr_meta.get("pr_head_sha"),
+        pr_base_sha=base_sha,
+        context_source=(
+            pr_meta.get("context_source")
+            if pr_meta.get("provider")
+            else ("command line" if cli_context else "none")
+        ) or "provider metadata",
+        labels_source=labels_source,
     )
+
+
+def context_lines(ctx: RuleContext) -> list[str]:
+    """報告抬頭：結果綁定哪個 revision、PR context 與 labels 從哪裡來。"""
+    revision = f"Revision: {prc.tested_revision(ctx.repo_root)}"
+    if ctx.pr_head_sha:
+        revision += f" (PR head {ctx.pr_head_sha})"
+    return [
+        revision,
+        f"PR context: {ctx.context_source}",
+        f"PR labels: {len(ctx.pr_labels)} from {ctx.labels_source}",
+    ]
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -77,6 +110,7 @@ def main(argv: list[str] | None = None) -> int:
         results,
         family_map,
         engine_version_line=engine_gate.format_report_header(gate.engine_version),
+        context_lines=context_lines(ctx),
     )
 
 

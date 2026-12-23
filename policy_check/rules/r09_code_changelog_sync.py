@@ -3,7 +3,7 @@ from __future__ import annotations
 from fnmatch import fnmatch
 from pathlib import Path
 
-from policy_check.rules.base import RuleContext, RuleResult, Status
+from policy_check.rules.base import RuleContext, RuleResult, Status, not_evaluated
 from policy_check.rules.registry import register
 
 
@@ -42,6 +42,18 @@ class R09CodeChangelogSync:
                 message=f"Skipped by exemption label: {self.exempt_label}.",
                 exempt_label=self.exempt_label,
             )
+
+        if not ctx.changes_known:
+            if ctx.has_pr_context:
+                return RuleResult(
+                    rule_id=self.rule_id,
+                    status=Status.WARN,
+                    message=(
+                        "PR context is present but its change set could not be computed "
+                        "(base commit unavailable, e.g. a shallow checkout) — not evaluated."
+                    ),
+                )
+            return not_evaluated(self.rule_id, "PR diff context")
 
         code_paths = ctx.config.get("code_paths") or []
         has_code_change = any(

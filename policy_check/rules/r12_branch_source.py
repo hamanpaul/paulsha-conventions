@@ -3,7 +3,7 @@ from __future__ import annotations
 import re
 
 from policy_check import config as policy_config
-from policy_check.rules.base import RuleContext, RuleResult, Status
+from policy_check.rules.base import RuleContext, RuleResult, Status, not_evaluated
 from policy_check.rules.registry import register
 
 
@@ -32,11 +32,7 @@ class R12BranchSource:
             )
 
         if not ctx.pr_base_ref or not ctx.pr_head_ref:
-            return RuleResult(
-                rule_id=self.rule_id,
-                status=Status.PASS,
-                message="Missing PR base/head ref; treat as non-PR context.",
-            )
+            return not_evaluated(self.rule_id, "PR context (base/head ref)")
 
         source = (
             f"{policy_config.config_path(ctx.repo_root).name}:branch_source.allowed_prefixes"

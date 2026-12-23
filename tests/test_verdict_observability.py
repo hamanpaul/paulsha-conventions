@@ -1,0 +1,272 @@
+"""#84：缺 context 不得回報 pass、verdict 必須出現在 log、labels 來源必須可追溯。"""
+from __future__ import annotations
+
+import json
+import os
+import subprocess
+from pathlib import Path
+
+import pytest
+import yaml
+
+from policy_check import cli, pr_context
+from policy_check.report import emit
+from policy_check.rules.base import RuleContext, RuleResult, Status, not_evaluated
+from policy_check.rules.r09_code_changelog_sync import R09CodeChangelogSync
+from policy_check.rules.r18_docs_sync import R18DocsSync
+
+ROOT = Path(__file__).resolve().parent.parent
+PR_RULES = ("R-09", "R-10", "R-11", "R-12", "R-17", "R-18")
+
+
+@pytest.fixture(autouse=True)
+def isolate_provider(monkeypatch):
+    for name in (
+        "CI_MERGE_REQUEST_IID", "GITHUB_EVENT_PATH", "GITHUB_ACTIONS",
+        "GITHUB_STEP_SUMMARY", "POLICY_PR_LABELS_FILE",
+    ):
+        monkeypatch.delenv(name, raising=False)
+
+
+def _git(repo: Path, *args: str) -> str:
+    return subprocess.run(
+        ["git", "-C", str(repo), "-c", "user.name=t", "-c", "user.email=t@example.com", *args],
+        check=True, capture_output=True, text=True,
+    ).stdout.strip()
+
+
+@pytest.fixture
+def repo(tmp_path):
+    root = tmp_path / "repo"
+    root.mkdir()
+    _git(root, "init", "-q", "-b", "main")
+    version = (ROOT / "VERSION").read_text(encoding="utf-8").strip()
+    (root / ".project-policy.yml").write_text(
+        f"policy_profile: flat\npolicy_version: {version}\n", encoding="utf-8"
+    )
+    _git(root, "add", ".")
+    _git(root, "commit", "-qm", "init")
+    _git(root, "update-ref", "refs/remotes/origin/main", "HEAD")
+    return root
+
+
+def _event(repo: Path, monkeypatch, *, labels=(), body="text", number=7) -> None:
+    path = repo.parent / "event.json"
+    path.write_text(json.dumps({
+        "pull_request": {
+            "number": number, "title": "fix: x", "body": body,
+            "labels": [{"name": name} for name in labels],
+            "base": {"ref": "main"}, "head": {"ref": "feature/x", "sha": "b" * 40},
+        },
+        "repository": {"visibility": "public"},
+    }), encoding="utf-8")
+    monkeypatch.setenv("GITHUB_EVENT_PATH", str(path))
+
+
+def _live(repo: Path, monkeypatch, payload) -> None:
+    path = repo.parent / "labels.json"
+    path.write_text(payload if isinstance(payload, str) else json.dumps(payload), encoding="utf-8")
+    monkeypatch.setenv("POLICY_PR_LABELS_FILE", str(path))
+
+
+# --- 陷阱 1：缺 context ---------------------------------------------------------
+
+def test_bare_run_marks_every_pr_rule_as_not_evaluated(repo, capsys):
+    cli.main(["--repo", str(repo), "--only", ",".join(PR_RULES)])
+    out = capsys.readouterr().out
+    assert "- pass: 0" in out
+    assert f"- skip (not evaluated): {len(PR_RULES)}" in out
+    assert "PR context: none" in out
+    for rule_id in PR_RULES:
+        assert f"{rule_id} — skip" in out
+
+
+def test_exempt_and_unevaluated_skips_are_counted_apart(capsys):
+    emit([
+        RuleResult("R-17", Status.SKIP, "exempt", exempt_label="policy-exempt:issue-link"),
+        not_evaluated("R-10", "PR context (title)"),
+    ])
+    out = capsys.readouterr().out
+    assert "- skip (exempt): 1" in out
+    assert "- skip (not evaluated): 1" in out
+
+
+def test_empty_pr_body_is_known_context_not_missing_context(repo, monkeypatch):
+    _event(repo, monkeypatch, body=None)
+    context = cli.build_context(_args(repo))
+    assert context.pr_body == ""
+
+
+@pytest.mark.parametrize("rule", [R09CodeChangelogSync, R18DocsSync])
+def test_uncomputable_diff_in_a_pr_warns_instead_of_passing(tmp_path, rule):
+    context = RuleContext(
+        repo_root=tmp_path, profile="flat", policy_version="1.0.0",
+        config={"code_paths": ["**/*.py"]}, provider="github", changes_known=False,
+    )
+    result = rule().check(context)
+    assert result.status == Status.WARN
+    assert "not evaluated" in result.message
+
+
+def test_changes_known_distinguishes_empty_diff_from_missing_base(repo):
+    assert pr_context.changes_known("main", repo) is True
+    assert pr_context.changed_files("main", repo) == []
+    assert pr_context.changes_known("does-not-exist", repo) is False
+    assert pr_context.changes_known(None, repo) is False
+
+
+# --- 陷阱 2：labels ------------------------------------------------------------
+
+def _args(repo: Path):
+    import argparse
+    return argparse.Namespace(
+        repo=str(repo), pr_title=None, pr_body=None, pr_labels=None,
+        pr_base_ref=None, pr_head_ref=None, repo_visibility=None, only=None,
+    )
+
+
+def test_live_labels_replace_a_stale_event_snapshot(repo, monkeypatch):
+    _event(repo, monkeypatch, labels=[])
+    _live(repo, monkeypatch, {
+        "pull_number": 7, "fetched_at": "2026-01-01T00:00:00Z",
+        "labels": ["policy-exempt:issue-link"],
+    })
+    context = cli.build_context(_args(repo))
+    assert context.pr_labels == ["policy-exempt:issue-link"]
+    assert context.labels_source == "live GitHub API at 2026-01-01T00:00:00Z"
+
+
+def test_live_labels_also_remove_a_withdrawn_exemption(repo, monkeypatch):
+    _event(repo, monkeypatch, labels=["wip"])
+    _live(repo, monkeypatch, {"pull_number": 7, "labels": []})
+    assert cli.build_context(_args(repo)).pr_labels == []
+
+
+@pytest.mark.parametrize("payload", [
+    "not json", [], {"pull_number": 8, "labels": ["wip"]}, {"labels": ["wip"]},
+    {"pull_number": 7, "labels": "wip"}, {"pull_number": 7, "labels": [1]},
+])
+def test_unusable_live_labels_fall_back_to_the_snapshot_and_say_so(repo, monkeypatch, payload):
+    _event(repo, monkeypatch, labels=["bug"])
+    _live(repo, monkeypatch, payload)
+    context = cli.build_context(_args(repo))
+    assert context.pr_labels == ["bug"]
+    assert "live lookup unavailable" in context.labels_source
+
+
+def test_missing_live_labels_file_falls_back(repo, monkeypatch):
+    _event(repo, monkeypatch, labels=["bug"])
+    monkeypatch.setenv("POLICY_PR_LABELS_FILE", str(repo / "absent.json"))
+    context = cli.build_context(_args(repo))
+    assert context.pr_labels == ["bug"]
+    assert "live lookup unavailable" in context.labels_source
+
+
+def test_caller_workflow_reevaluates_when_rule_inputs_change():
+    workflow = yaml.safe_load(
+        (ROOT / ".github/workflows/policy-check.yml").read_text(encoding="utf-8")
+    )
+    triggers = workflow[True]["pull_request"]["types"]  # YAML 1.1 把 `on` 解析成 True
+    assert {"opened", "synchronize", "reopened", "edited", "labeled", "unlabeled"} <= set(triggers)
+
+
+def test_label_token_is_scoped_to_its_own_step_and_adds_no_permission():
+    workflow = yaml.safe_load(
+        (ROOT / ".github/workflows/reusable-policy-check.yml").read_text(encoding="utf-8")
+    )
+    # 多要一項權限會讓只給 contents: read 的 caller 在啟動時就失敗。
+    assert workflow["permissions"] == {"contents": "read"}
+    holders = [
+        step["name"] for step in workflow["jobs"]["check"]["steps"]
+        if "github.token" in json.dumps(step.get("env", {}))
+    ]
+    assert holders == ["Read live PR labels"]
+
+
+def _run_label_step(tmp_path: Path, gh_script: str) -> tuple[subprocess.CompletedProcess, Path]:
+    workflow = yaml.safe_load(
+        (ROOT / ".github/workflows/reusable-policy-check.yml").read_text(encoding="utf-8")
+    )
+    step = next(
+        s for s in workflow["jobs"]["check"]["steps"] if s.get("name") == "Read live PR labels"
+    )
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    gh = bin_dir / "gh"
+    gh.write_text(f"#!/usr/bin/env bash\n{gh_script}\n", encoding="utf-8")
+    gh.chmod(0o755)
+    target = tmp_path / "labels.json"
+    result = subprocess.run(
+        ["bash", "--noprofile", "--norc", "-eo", "pipefail", "-c", step["run"]],
+        env={
+            "PATH": f"{bin_dir}:{os.environ['PATH']}", "PR_REPOSITORY": "o/r",
+            "PR_NUMBER": "7", "LABELS_FILE": str(target),
+        },
+        capture_output=True, text=True, check=False,
+    )
+    return result, target
+
+
+def test_label_step_writes_what_the_engine_reads(tmp_path):
+    result, target = _run_label_step(tmp_path, r"printf 'wip\npolicy-exempt:issue-link\n'")
+    assert result.returncode == 0, result.stderr
+    payload = json.loads(target.read_text(encoding="utf-8"))
+    assert payload["pull_number"] == 7
+    assert payload["labels"] == ["wip", "policy-exempt:issue-link"]
+
+
+def test_label_step_reports_an_empty_label_set_as_known(tmp_path):
+    _result, target = _run_label_step(tmp_path, "true")
+    assert json.loads(target.read_text(encoding="utf-8"))["labels"] == []
+
+
+def test_label_step_degrades_without_failing_the_job(tmp_path):
+    result, target = _run_label_step(tmp_path, "exit 1")
+    assert result.returncode == 0
+    assert "Live PR labels unavailable" in result.stdout
+    assert not target.exists()
+
+
+# --- 陷阱 3：verdict 可見性 -----------------------------------------------------
+
+def test_step_summary_does_not_replace_stdout(tmp_path, monkeypatch, capsys):
+    summary = tmp_path / "summary.md"
+    monkeypatch.setenv("GITHUB_STEP_SUMMARY", str(summary))
+    assert emit([RuleResult("R-17", Status.FAIL, "broken")]) == 1
+    out = capsys.readouterr().out
+    assert "R-17 — fail" in out
+    assert summary.read_text(encoding="utf-8") == out
+
+
+def test_actions_log_annotates_each_failure(monkeypatch, capsys):
+    monkeypatch.setenv("GITHUB_ACTIONS", "true")
+    emit([
+        RuleResult("R-10", Status.FAIL, "bad title\n100%"),
+        RuleResult("R-17", Status.WARN, "advisory"),
+    ])
+    annotations = [l for l in capsys.readouterr().out.splitlines() if l.startswith("::error")]
+    assert annotations == ["::error title=policy-check R-10::bad title%0A100%25"]
+
+
+def test_report_text_cannot_inject_workflow_commands(monkeypatch, capsys):
+    monkeypatch.setenv("GITHUB_ACTIONS", "true")
+    emit([RuleResult("R-11", Status.FAIL, "unchecked", detail="::add-mask::x")])
+    lines = capsys.readouterr().out.splitlines()
+    token = lines[0].removeprefix("::stop-commands::")
+    assert len(token) == 32
+    assert lines.index("::add-mask::x") < lines.index(f"::{token}::")
+
+
+def test_report_header_binds_revision_and_context(repo, monkeypatch, capsys):
+    _event(repo, monkeypatch, labels=["bug"])
+    cli.main(["--repo", str(repo), "--only", "R-10"])
+    out = capsys.readouterr().out
+    assert _git(repo, "rev-parse", "HEAD") in out
+    assert "PR head " + "b" * 40 in out
+    assert "PR context: GitHub pull_request event" in out
+    assert "PR labels: 1 from GitHub event snapshot" in out
+
+
+def test_dirty_tree_is_not_reported_as_the_commit(repo):
+    (repo / "new.txt").write_text("x", encoding="utf-8")
+    assert pr_context.tested_revision(repo).endswith("+ uncommitted changes")

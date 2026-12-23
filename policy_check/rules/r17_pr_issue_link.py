@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import re
 
-from policy_check.rules.base import RuleContext, RuleResult, Status
+from policy_check.rules.base import RuleContext, RuleResult, Status, not_evaluated
 from policy_check.rules.registry import register
 
 
@@ -31,12 +31,8 @@ class R17PrIssueLink:
                 exempt_label=self.exempt_label,
             )
 
-        if not ctx.pr_body:
-            return RuleResult(
-                rule_id=self.rule_id,
-                status=Status.PASS,
-                message="No PR body provided; treat as non-PR context.",
-            )
+        if ctx.pr_body is None:
+            return not_evaluated(self.rule_id, "PR context (body)")
 
         if not self._issue_ref_pattern.search(ctx.pr_body):
             return RuleResult(
@@ -54,10 +50,13 @@ class R17PrIssueLink:
 
         return RuleResult(
             rule_id=self.rule_id,
-            status=Status.FAIL,
+            # Advisory by design: a reference-only PR is legitimate, and the worst case
+            # of a missed keyword is an issue that has to be closed by hand. See
+            # docs/rule-disposition.md for the evidence behind the downgrade.
+            status=Status.WARN,
             message=(
-                "PR body references an issue (#N) but uses no closing keyword. "
-                "Use Closes/Fixes/Resolves #N so merge auto-closes and cross-references "
-                "the issue, or apply the policy-exempt:issue-link label for reference-only PRs."
+                "PR body references an issue (#N) but uses no closing keyword (advisory). "
+                "If this PR is meant to close the issue, write Closes/Fixes/Resolves #N; "
+                "a reference-only PR needs no change."
             ),
         )
