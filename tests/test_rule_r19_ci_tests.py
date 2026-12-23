@@ -1,9 +1,17 @@
 from __future__ import annotations
 
+import os
+import subprocess
+import sys
 from pathlib import Path
+
+import pytest
+import yaml
 
 from policy_check.rules import registry
 from policy_check.rules.base import RuleContext, Status
+
+ROOT = Path(__file__).resolve().parent.parent
 
 
 def make_ctx(
@@ -116,3 +124,154 @@ def test_r19_falls_back_to_string_matching_for_invalid_yaml(tmp_path):
     result = get_rule().check(make_ctx(tmp_path))
     assert result.status == Status.WARN
     assert "回退整檔字串比對" in result.detail
+
+
+def make_workflow_repo(root: Path, *runs: str) -> Path:
+    """A repo with a test suite whose only workflow has one named step per ``runs``."""
+    (root / "tests").mkdir()
+    (root / "tests" / "test_sample.py").write_text(
+        "def test_sample():\n    assert True\n", encoding="utf-8"
+    )
+    workflow_dir = root / ".github" / "workflows"
+    workflow_dir.mkdir(parents=True)
+    steps = [{"name": f"step {index}", "run": run} for index, run in enumerate(runs, start=1)]
+    workflow = {"name": "CI", "on": "pull_request", "jobs": {"unit": {"steps": steps}}}
+    (workflow_dir / "ci.yml").write_text(yaml.safe_dump(workflow), encoding="utf-8")
+    return root
+
+
+def test_r19_accepts_downstream_venv_invocation_end_to_end(fixture_repo):
+    # The exact line from issue #83, through the real CLI on a real git repository.
+    repo = fixture_repo("ci-tests/venv-path-qualified")
+    version = (ROOT / "VERSION").read_text(encoding="utf-8").strip()
+    (repo / ".project-policy.yml").write_text(
+        f"policy_profile: flat\npolicy_version: {version}\ncode_paths: []\n",
+        encoding="utf-8",
+    )
+    subprocess.run(["git", "init", "-q", str(repo)], check=True)
+    env = {k: v for k, v in os.environ.items() if not k.startswith(("GITHUB_", "CI_"))}
+    result = subprocess.run(
+        [sys.executable, "-m", "policy_check", "--repo", str(repo), "--only", "R-19"],
+        cwd=ROOT, capture_output=True, text=True, env=env, check=False,
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert "R-19 — pass" in result.stdout
+    assert "ci.yml" in result.stdout
+
+
+@pytest.mark.parametrize(
+    "run",
+    [
+        ".venv/bin/python -m pytest -q tests",
+        ".venv/bin/python3 -m pytest",
+        ".venv/bin/python3.11 -m unittest",
+        "./.venv/bin/pytest -q",
+        '"$VENV/bin/pytest" -q',
+        '"${VENV}/bin/python" -m pytest',
+        "/opt/venv/bin/py.test tests",
+        "PYTHONPATH=src .venv/bin/python -m pytest",
+        ".venv/bin/pip install pytest && .venv/bin/python -m pytest",
+        # A separator inside quotes belongs to the test command, it does not end it.
+        'pytest -q -k "a; b"',
+    ],
+)
+def test_r19_recognises_direct_test_command(tmp_path, run):
+    result = get_rule().check(make_ctx(make_workflow_repo(tmp_path, run)))
+    assert result.status == Status.PASS, result.detail
+    assert "not evidence" in result.message
+
+
+@pytest.mark.parametrize(
+    "run",
+    [
+        # Installs stay installs, whatever the path in front of pip or python.
+        ".venv/bin/pip install pytest",
+        ".venv/bin/python -m pip install pytest",
+        '"$VENV/bin/pip" install -U pytest',
+        "uv pip install pytest",
+        "uv add --dev pytest",
+        "uv tool install pytest",
+        "poetry add --group test pytest",
+        "pipenv install pytest",
+        # Naming a test tool is not running it, launcher or not.
+        'echo "run pytest"',
+        'echo "first; pytest -q; done"',
+        "grep pytest setup.cfg",
+        "cat .venv/bin/pytest",
+        "which pytest",
+        "timeout 60 grep pytest build.log",
+        "time -p cat pytest",
+        "env | grep pytest",
+        "uv run ruff check pytest",
+        "uvx --with pytest ruff check .",
+        'bash -c "echo pytest"',
+        'bash -c "pip install pytest"',
+        "bash scripts/pytest",
+        "coverage report --include pytest",
+        "tox -e pytest",
+        # Basename matching covers python and pytest only.
+        "tools/go test",
+        "./make test",
+        # The interpreter alone proves nothing.
+        ".venv/bin/python scripts/build.py",
+        ".venv/bin/python -m build",
+    ],
+)
+def test_r19_fails_when_tests_are_only_installed_or_mentioned(tmp_path, run):
+    result = get_rule().check(make_ctx(make_workflow_repo(tmp_path, run)))
+    assert result.status == Status.FAIL, result.message
+    assert "recognised test command" in result.message
+
+
+UNSUPPORTED_FORMS = [
+    "uv run pytest -q",
+    "uv run --frozen --extra dev python -m pytest",
+    "uv run --with pytest-cov -- pytest",
+    "uv run -m pytest",
+    "uv tool run pytest",
+    "uvx --from pytest pytest",
+    "poetry run pytest",
+    "poetry -C pkg run python -m unittest",
+    "pipenv run pytest",
+    "pdm run pytest",
+    "hatch -e test run pytest",
+    "tox -e py311 -- pytest tests",
+    "nox -s tests -- pytest",
+    "env -u DISPLAY FOO=1 pytest",
+    'bash -c "pytest -q"',
+    'bash -euo pipefail -c "cd pkg && .venv/bin/python -m pytest"',
+    "sh -c 'uv run pytest'",
+    "time pytest",
+    "timeout -k 10 5m .venv/bin/python -m pytest",
+    "timeout --signal KILL 600 cargo test --workspace",
+    'xvfb-run -a -s "-screen 0 1024x768x24" pytest',
+    ".venv/bin/coverage run --source src -m pytest",
+    "uv run coverage run -m unittest discover",
+]
+
+
+@pytest.mark.parametrize("run", UNSUPPORTED_FORMS)
+def test_r19_reports_launcher_form_as_unsupported_not_as_no_tests(tmp_path, run):
+    repo = make_workflow_repo(tmp_path, "pip install pytest", run)
+    result = get_rule().check(make_ctx(repo))
+    assert result.status == Status.WARN
+    assert "NOT confirmed: ci.yml:unit/step 2." in result.message
+    assert "unsupported" in result.detail
+
+    strict = get_rule().check(make_ctx(repo, config={"r19": {"strict": True}}))
+    assert strict.status == Status.FAIL
+    assert "NOT confirmed: ci.yml:unit/step 2." in strict.message
+
+
+def test_r19_recognised_command_outweighs_unsupported_form(tmp_path):
+    # Repositories that already pass must not turn WARN (or FAIL under strict).
+    repo = make_workflow_repo(tmp_path, "uv run pytest", ".venv/bin/pytest")
+    result = get_rule().check(make_ctx(repo, config={"r19": {"strict": True}}))
+    assert result.status == Status.PASS
+
+
+def test_r19_unsupported_form_does_not_hide_other_findings(tmp_path):
+    repo = make_workflow_repo(tmp_path, "python -m pip install pytest", "uv run pytest")
+    detail = get_rule().check(make_ctx(repo)).detail
+    assert "step 1" in detail and "安裝行" in detail
+    assert "step 2" in detail and "unsupported" in detail
