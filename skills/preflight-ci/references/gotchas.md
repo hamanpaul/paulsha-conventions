@@ -21,11 +21,21 @@
 
 ## R-17 issue links
 
-- **Symptom:** policy reports R-17 failure.
+- **Symptom:** policy reports an R-17 warning.
 - **Why:** PR body contains a bare `#N` without `Closes`, `Fixes`, or
-  `Resolves`.
-- **Fix:** use a closing keyword, remove the `#`, or apply the allowlisted
-  issue-link exemption with a reason.
+  `Resolves`. This is advisory (WARN) and does not fail the gate; engines older
+  than 1.0.20 still fail it.
+- **Fix:** use a closing keyword if the PR should close the issue. A
+  reference-only PR needs no change.
+
+## "Not evaluated" is not a CI prediction
+
+- **Symptom:** a bare `python3 -m policy_check --repo .` is green but the PR fails
+  in CI.
+- **Why:** without PR metadata the PR rules report `skip (not evaluated)`. They
+  were not checked, so the result says nothing about them.
+- **Fix:** run preflight with the real title, body, labels, base, and head. The
+  `policy:` line lists any rule that was still not evaluated.
 
 ## R-09 changelog
 
@@ -51,15 +61,67 @@
 
 - **Symptom:** engine gate reports a VERSION mismatch.
 - **Why:** the installed skill's adjacent `paulsha-conventions/VERSION` does
-  not match the target repo's `.project-policy.yml.policy_version`.
-- **Fix:** update the deployed conventions checkout and target policy version
-  through the normal release/rollout process. Never fall back silently.
+  not match the target repo's `.project-policy.yml.policy_version`. The wrapper
+  does not pick another engine by itself.
+- **Fix:** pass `--conventions-version <the pinned version>` to use an installed
+  runtime of it, plus `--fetch-engine` if it is not installed. To move the
+  repository to the newer version, follow the normal release/rollout process.
+
+## install.sh refuses to replace the skill link
+
+- **Symptom:** `refusing to replace skill symlink outside runtime root` when
+  installing a second distribution, or a bundle beside a source-checkout skill.
+- **Why:** `~/.agents/skills/preflight-ci` belongs to the other installation, and
+  an installer never takes over a link it does not own.
+- **Fix:** give the new installation its own location:
+  `./install.sh --root <root> --skill-target <root>/skills/preflight-ci`. The
+  existing skill still finds and uses it.
+
+## No installed runtime of a declared source
+
+- **Symptom:** `no installed runtime of conventions source <repo>`.
+- **Why:** the target refers to a distribution other than the running one. The
+  running one is not used in its place, and a declaration alone never causes a
+  download, because it would let a repository choose code this machine executes.
+- **Fix:** install that distribution's bundle, or decide to trust it yourself:
+  `--conventions-source https://<host>/<group>/<repo> --fetch-engine`.
+- **If it is installed:** a runtime inside a git work tree is ignored on purpose,
+  because a cloned repository could bring its own. Install it elsewhere, for
+  example under `~/.local/share`.
+
+## The target's conventions source is unclear or conflicting
+
+- **Symptom:** `cannot tell which conventions source` or `more than one
+  conventions source`, each with file and line.
+- **Why:** an include path contains a CI variable that only GitLab can expand, or
+  the manifest, workflows, and includes name different engines. Guessing could
+  judge the repository with the wrong rules.
+- **Fix:** pass the intended one with `--conventions-source` for this run, or make
+  the declarations agree. A source the repository does not declare is refused.
+
+## The fetched engine cannot reach its remote
+
+- **Symptom:** `cannot reach <url> to resolve tag vX.Y.Z`, although the same host
+  works in your shell.
+- **Why:** the resolver runs git with a minimal environment and never prompts, so
+  proxy or credential environment variables are not seen.
+- **Fix:** configure the proxy or credential helper through `git config`. With no
+  network, add `--offline` if that version was fetched before.
+
+## A release tag moved
+
+- **Symptom:** `tag vX.Y.Z of <url> moved`.
+- **Why:** an earlier fetch bound that version to another commit. A release tag
+  must not change, so neither commit is trusted.
+- **Fix:** find out why the tag changed before removing the recorded
+  `~/.cache/paulsha-conventions/preflight/@<host>/<repo>/vX.Y.Z.json`.
 
 ## Invalid cache artifact removal
 
 - **Symptom:** `_populate_cache` reports `invalid cache artifact already exists`.
 - **Why:** an interrupted resolve step created a partial cache at
-  `~/.cache/paulsha-conventions/preflight/<repo-owner>/<repo>/<sha>`.
+  `~/.cache/paulsha-conventions/preflight/<repo-owner>/<repo>/<sha>`
+  (`.../preflight/@<host>/<repo>/<sha>` for `--fetch-engine`).
 - **Fix:** confirm the exact `<repo>@<sha>` target from the error and quarantine
   or trash only that directory (example:
   `~/.cache/paulsha-conventions/preflight/hamanpaul/paulsha-conventions/<sha>/`).

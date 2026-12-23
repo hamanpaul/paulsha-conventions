@@ -1,0 +1,14 @@
+name: CI
+on:
+  pull_request:
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Create venv
+        run: |
+          uv venv .venv
+          uv pip install --python .venv/bin/python -e ".[test]"
+      - name: Run tests
+        run: .venv/bin/python -m pytest -q tests

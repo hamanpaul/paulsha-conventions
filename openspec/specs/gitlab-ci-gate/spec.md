@@ -17,11 +17,11 @@ TBD - created by archiving change gitlab-internalization. Update Purpose after a
 
 #### Scenario: 非 MR pipeline 回退空 context
 - **WHEN** 既非 GitLab MR（無 `CI_MERGE_REQUEST_IID`）亦非 GitHub event
-- **THEN** `load_pr_meta()` 回 `{}`，PR 面向規則以「非 PR context」處理（與現行相同）
+- **THEN** `load_pr_meta()` 回 `{}`，PR 面向規則回報 skip（not evaluated），不回報 pass
 
 ### Requirement: changed_files 依 base 類型解析
 
-`changed_files` SHALL 依 base 是 commit SHA 或 branch name 走不同 diff 命令，避免把 SHA 塞入 `origin/<ref>` 樣板產生無效 ref 而靜默回空清單（導致 diff 依賴型規則假 PASS）。
+`changed_files` SHALL 依 base 是 commit SHA 或 branch name 走不同 diff 命令，避免把 SHA 塞入 `origin/<ref>` 樣板產生無效 ref 而靜默回空清單（導致 diff 依賴型規則假 PASS）。merged results pipeline 的 `HEAD` 是 target branch 與 MR 的合併結果，base SHALL 改用只有它提供的 `CI_MERGE_REQUEST_TARGET_BRANCH_SHA`，所有與 base 比較的規則才不會算入 target 上別人的變更。
 
 #### Scenario: base 為 SHA 不加 origin 前綴
 - **WHEN** GitLab 提供 `CI_MERGE_REQUEST_DIFF_BASE_SHA`
@@ -30,6 +30,10 @@ TBD - created by archiving change gitlab-internalization. Update Purpose after a
 #### Scenario: base 為 branch name 沿用 origin
 - **WHEN** 只有 target branch name（無 diff base SHA）
 - **THEN** 以 `git diff origin/<target>...HEAD` 取變更檔
+
+#### Scenario: merged results pipeline
+- **WHEN** `HEAD` 是 target 與 source 的合併結果，`CI_MERGE_REQUEST_TARGET_BRANCH_SHA` 為 target tip，且只有 target branch 新增了 changelog fragment、刪除了文件仍引用的檔案
+- **THEN** 變更集只含該 MR 的檔案，MR 改動 code 而沒有 fragment 時 R-09 回報 FAIL，R-22 不把該檔案算成本次移除
 
 ### Requirement: R-12 在 GitLab provider 下標 NA
 
@@ -41,7 +45,7 @@ R-12（分支來源）的 `main` + `feature/*`/`wt/*` 慣例為 hamanpaul 專屬
 
 ### Requirement: R-23 pip-mode attestation（fail-closed）
 
-R-23 SHALL 支援顯式 `conventions_engine.mode`：`pip` 時比對已安裝 `policy-check` distribution 版本 ↔ `policy_version`，且求值序上 `mode == "pip"` 先判、獨立於 `conventions_engine.repo`（repo 未設也照跑、不早退 NA）。版本比對用 PEP 440 正規化（policy `-fix.N` ↔ `.postN`）。GitHub 的 `workflow`（預設/未設）路徑行為不變。
+R-23 SHALL 支援顯式 `conventions_engine.mode`：`pip` 時比對已安裝 `policy-check` distribution 版本 ↔ `policy_version`，且求值序上 `mode == "pip"` 先判、獨立於 `conventions_engine.repo`（repo 未設也照跑、不早退 NA）。版本比對用 PEP 440 正規化（policy `-fix.N` ↔ `.postN`）。引擎由 repo 外部指定且不同於 `policy_version` 時，已安裝版本不是 repo 自己的 pin，R-23 SHALL 回報 not evaluated。GitHub 的 `workflow`（預設/未設）路徑行為不變。
 
 #### Scenario: 已安裝版本相符則 PASS
 - **WHEN** `mode: pip` 且已安裝 `policy-check` 版本正規化後等於 `policy_version`（含 `-fix.N`↔`.postN`）
@@ -50,6 +54,10 @@ R-23 SHALL 支援顯式 `conventions_engine.mode`：`pip` 時比對已安裝 `po
 #### Scenario: 版本不符則 FAIL
 - **WHEN** `mode: pip` 且已安裝版本與 `policy_version` 不符
 - **THEN** R-23 FAIL
+
+#### Scenario: 引擎由外部指定
+- **WHEN** `mode: pip` 且該次執行以 `--engine-version` 指定不同於 `policy_version` 的引擎
+- **THEN** R-23 回報 skip（not evaluated），不回報 pass 或 fail
 
 #### Scenario: 套件未安裝 fail-closed
 - **WHEN** `mode: pip` 但 `policy-check` 未安裝（`PackageNotFoundError`）

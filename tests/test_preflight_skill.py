@@ -6,6 +6,8 @@ import subprocess
 import sys
 from pathlib import Path
 
+import pytest
+
 
 REPO = Path(__file__).resolve().parents[1]
 SKILL = REPO / "skills" / "preflight-ci"
@@ -132,6 +134,57 @@ def test_preflight_skill_wrapper_keeps_target_as_working_directory(
     )
     assert result.returncode == 0, result.stderr
     assert result.stdout.strip() == str(target)
+
+
+@pytest.mark.parametrize(
+    "option",
+    [
+        ("--repo", "/elsewhere"),
+        ("--repo=/elsewhere",),
+        ("--engine-source", "/elsewhere"),
+        ("--engine-sou=/elsewhere",),  # argparse takes an abbreviation for the option
+        ("--e", "/elsewhere"),
+        ("--installed-manifest=/elsewhere",),
+    ],
+)
+def test_source_skill_refuses_the_options_it_sets_itself(tmp_path: Path, option) -> None:
+    subprocess.run(["git", "init", "-q", str(tmp_path)], check=True)
+    fake_python = tmp_path / "python"
+    fake_python.write_text("#!/usr/bin/env bash\necho PREFLIGHT PASS\n", encoding="utf-8")
+    fake_python.chmod(0o755)
+    result = subprocess.run(
+        [str(SKILL / "scripts" / "preflight.sh"), "--offline", *option],
+        cwd=tmp_path,
+        env={**os.environ, "PSC_PREFLIGHT_PYTHON": str(fake_python)},
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert result.returncode == 2
+    assert f"ERROR: {option[0].split('=')[0]} is set by this skill" in result.stderr
+    assert "PASS" not in result.stdout
+
+
+def test_source_skill_finds_its_checkout_from_a_hook_in_a_linked_worktree(tmp_path: Path) -> None:
+    def git(cwd: Path, *args: str) -> None:
+        subprocess.run(
+            ["git", "-c", "user.name=t", "-c", "user.email=t@example.com", *args],
+            cwd=cwd, env={**os.environ, "HOME": str(tmp_path), "PSC_PREFLIGHT_PYTHON": "/bin/echo"},
+            check=True, capture_output=True,
+        )
+
+    main, linked = tmp_path / "main", tmp_path / "linked"
+    main.mkdir()
+    git(main, "init", "-q")
+    git(main, "commit", "-q", "--allow-empty", "-m", "a")
+    git(main, "worktree", "add", "-q", str(linked))
+    hook = main / ".git" / "hooks" / "pre-commit"
+    hook.parent.mkdir(exist_ok=True)
+    # git exports GIT_DIR to this hook, which must not decide where the skill's own checkout is.
+    hook.write_text(f'#!/usr/bin/env bash\n"{SKILL}/scripts/preflight.sh" --offline > "{tmp_path}/out"\n')
+    hook.chmod(0o755)
+    git(linked, "commit", "-q", "--allow-empty", "-m", "b")
+    assert f"--repo {linked} --engine-source {REPO}" in (tmp_path / "out").read_text()
 
 
 def test_deployed_skill_delegates_to_stable_runtime_launcher(tmp_path: Path) -> None:

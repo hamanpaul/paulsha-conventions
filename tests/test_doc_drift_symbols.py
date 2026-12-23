@@ -1,4 +1,6 @@
 # tests/test_doc_drift_symbols.py
+import pytest
+
 from policy_check.doc_drift import symbols
 
 # 取自 `ctags --output-format=json` 對 Foo.close / Bar.close / top_level 的實際輸出
@@ -30,3 +32,25 @@ def test_foo_and_bar_close_are_distinct_identities():
         ("Python", "member", "Foo", "close"),
         ("Python", "member", "Bar", "close"),
     }
+
+
+def test_ctags_option_files_cannot_hide_symbols(tmp_path, monkeypatch):
+    """使用者 HOME 與受檢 repo（cwd）裡的 .ctags.d 都不得影響抽取結果。"""
+    (tmp_path / ".ctags.d").mkdir()
+    (tmp_path / ".ctags.d" / "a.ctags").write_text("--exclude=src\n", encoding="utf-8")
+    (tmp_path / "tree" / "src").mkdir(parents=True)
+    (tmp_path / "tree" / "src" / "a.py").write_text("def alpha_one():\n    pass\n", encoding="utf-8")
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.chdir(tmp_path)
+    got = symbols.parse_ctags_json(symbols._run_ctags(tmp_path / "tree"))
+    assert ("Python", "function", "", "alpha_one") in got
+
+
+def test_failing_ctags_is_an_error_and_not_an_empty_symbol_list(tmp_path, monkeypatch):
+    fake = tmp_path / "bin" / "ctags"
+    fake.parent.mkdir()
+    fake.write_text("#!/bin/sh\necho 'ctags: Unknown option' >&2\nexit 1\n", encoding="utf-8")
+    fake.chmod(0o755)
+    monkeypatch.setenv("PATH", f"{fake.parent}:/usr/bin:/bin")
+    with pytest.raises(RuntimeError, match="Unknown option"):
+        symbols._run_ctags(tmp_path)

@@ -36,6 +36,9 @@ R-22 MUST 委由 `doc-drift-core` 以 universal-ctags 對 `base..head` 計算本
 - **限定式引用**（如 `Foo.close`、`mod.func`）命中本次被移除的 scoped identity 時 MUST 回報 FAIL。
 - **裸名引用**（如 `close`）MUST 保守處理——僅當該名稱在 head **完全消失**才 MUST 回報 FAIL；若該名稱在 head 仍有同名留存（部分移除）MUST 回報 WARN（ambiguous）且 MUST NOT 靜默放過。
 
+ctags 執行失敗時 R-22 MUST 報錯中止，MUST NOT 當成沒有 symbol；使用者或受檢 repo 的 ctags 選項檔
+MUST NOT 影響抽取結果。
+
 R-22 MUST NOT 對 docs 引用的 symbol 做全域稽核（不得僅因某 symbol 在 repo 找不到、但非本次移除而回報）。語言支援以 `doc-drift-core` 語言註冊表為準，至少涵蓋 Python；bash 與 C/C++ 依本案 phase 漸次納入。對外語義相對前版為單調更嚴或等價。
 
 #### Scenario: 限定式引用命中本次移除的 symbol
@@ -54,16 +57,24 @@ R-22 MUST NOT 對 docs 引用的 symbol 做全域稽核（不得僅因某 symbol
 - **WHEN** 一份 in-scope doc 引用的 symbol 其定義在 head 仍存在
 - **THEN** R-22 不因該 symbol 回報
 
+#### Scenario: PATH 上的 ctags 不支援 JSON 輸出
+- **WHEN** 有 base commit，且 ctags 以非零 exit code 結束
+- **THEN** 引擎以錯誤結束並指出需要 universal-ctags，不回報 PASS
+
 #### Scenario: 非 Python 語言的 symbol 被本次移除
 - **WHEN** 本次變更移除某 bash function 或 C/C++ symbol（該語言已在註冊表），一份 in-scope doc 在 head 仍以反引號限定式引用之
 - **THEN** R-22 回報 FAIL
 
 ### Requirement: 無 diff context 時優雅降級
-R-22 MUST 在缺少可解析 base ref 的脈絡（如本地 `python3 -m policy_check --repo .` 非 PR 脈絡）下仍可執行：path/連結懸空 MUST 降級為 WARN（無法證明為本次新破壞），且 symbol prong MUST 關閉。
+R-22 MUST 在缺少可解析 base ref 的脈絡（如本地 `python3 -m policy_check --repo .` 非 PR 脈絡）下仍可執行：path/連結懸空 MUST 降級為 WARN（無法證明為本次新破壞），且 symbol prong MUST 關閉。base 是 base commit 與 `HEAD` 的 merge-base：`origin/<base>` 優先於同名本機分支；provider 指定的 commit 不在本機、merge-base 算不出來，或 checkout 不是該 PR 時 MUST 視為沒有 base，MUST NOT 改用其他 commit。訊息 MUST 說明未評估，MUST NOT 把懸空稱為陳年。
 
 #### Scenario: 本地無 base ref
 - **WHEN** 在無可解析 base ref 的脈絡下執行 R-22，且某 in-scope doc 含懸空路徑
 - **THEN** R-22 回報 WARN，且不對任何 symbol 回報
+
+#### Scenario: shallow clone 算不出 merge-base
+- **WHEN** base 與 head 各以 `--depth=1` 取得，兩者之間的歷史不在本機
+- **THEN** R-22 回報 WARN 並說明未評估，不以 base 分支的 tip 比對
 
 ### Requirement: 掃描範圍排除規格文件與自身 fixtures
 R-22 MUST 將 `openspec/**`、`docs/superpowers/**` 以及規則自身 fixtures

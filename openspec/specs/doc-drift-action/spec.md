@@ -21,12 +21,12 @@ Action MUST 提供兩種 mode，由輸入選擇：**doc-drift**（refs + paths +
 - **WHEN** 以 moc-alignment mode 執行並設定自訂受治理前綴
 - **THEN** Action 依該前綴判定 map 懸空與孤兒
 
-### Requirement: Action 自理 base/head 供給並在淺層 checkout 下不前置失敗
-Action MUST 從 GitHub event 取得 PR base/head 的精確 SHA 並委由核心供給契約確保物件存在，MUST NOT 仰賴 caller 的 `actions/checkout` 深度。當分析無法進行（物件取不到）時 MUST fail-fast 並輸出可行動訊息。
+### Requirement: Action 自行解析 base/head 且歷史不足時不猜測
+Action MUST 從 GitHub event 取得 PR base/head 的精確 SHA 並委由核心供給契約確保物件存在。算不出 base 與 `HEAD` 的分岔點，或物件取不到時 MUST fail-fast 並輸出可行動訊息。
 
-#### Scenario: 預設淺層 checkout 下不在分析前 fatal
-- **WHEN** caller 使用預設 `fetch-depth: 1` 的 checkout
-- **THEN** Action 自行取得 base 物件後完成分析，不因缺物件在分析前 fatal
+#### Scenario: 淺層 checkout 算不出分岔點
+- **WHEN** caller 使用預設 `fetch-depth: 1` 的 checkout，算不出 base 與 `HEAD` 的分岔點
+- **THEN** Action 以 exit 2 結束並說明需要完整歷史，不改拿其他 commit 比對，也不判通過
 
 ### Requirement: 結果輸出與 exit code
 Action MUST 在存在 FAIL 級懸空時以非零 exit code 結束（可擋 merge），WARN 為 advisory（不擋），並輸出可定位的清單（檔案 → 引用）。

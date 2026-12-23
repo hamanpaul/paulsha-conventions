@@ -32,9 +32,13 @@ class DriftProvisionError(Exception):
 
 def _require_base(root: Path, base_ref: str, head_ref: str) -> str:
     """解析並確保 base/head 物件存在；任一缺失即 raise（符合 doc-drift-core spec 的 fail-fast）。"""
-    base = resolve_base(root, base_ref)
+    # --base 是任意 revision（SHA、HEAD~1、分支名）；本機沒有時才當成 origin 的分支名。
+    base = resolve_base(root, None, base_ref) or resolve_base(root, base_ref)
     if not base:
-        raise DriftProvisionError(f"無法解析 base ref '{base_ref}'")
+        raise DriftProvisionError(
+            f"無法解析 base ref '{base_ref}'，或本機歷史不足以算出它與 HEAD 的分岔點"
+            "（shallow checkout？請擴大 fetch 深度）"
+        )
     if not (dd_provision.ensure_object(root, base) and dd_provision.ensure_object(root, head_ref)):
         raise DriftProvisionError(
             f"base/head 物件無法取得（shallow checkout？git fetch fallback 失敗）："

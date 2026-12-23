@@ -7,7 +7,7 @@
 
 > 這些是「靜態示範用」資料；CI 的 self-test 以 `tests/test_doc_drift_demo.py`
 > 在臨時 git repo 中重建 base→head 兩個 commit 來實際驗證 green/red 與 exit code，
-> 並故意使用 `fetch-depth: 1` 的 shallow checkout 來驗證 Action 自取 base 物件不會前置失敗。
+> 不依賴外層 checkout 的歷史深度。實際使用 Action 時 checkout 須設 `fetch-depth: 0`。
 
 ## 跑法（概念）
 

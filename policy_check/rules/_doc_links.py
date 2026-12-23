@@ -2,8 +2,10 @@ from __future__ import annotations
 
 import os
 import re
-import subprocess
 from pathlib import Path
+
+from policy_check.rules._git import GitScanError, git_output, git_paths
+from policy_check.rules.base import RuleContext
 
 LINK_RE = re.compile(r"\[[^\]]*\]\(([^)\s]+)\)")
 _CODE_EXTS = (".py", ".sh", ".yml", ".yaml", ".toml", ".js", ".ts",
@@ -36,32 +38,41 @@ def path_candidates(doc_rel: str, target: str) -> list[str]:
 
 
 def git_tracked(root: Path, rev: str | None = None) -> set[str]:
-    cmd = ["git", "-C", str(root)]
-    cmd += (["ls-tree", "-r", "--name-only", rev] if rev else ["ls-files"])
+    args = ("ls-tree", "-r", "--name-only", rev) if rev else ("ls-files",)
     try:
-        out = subprocess.check_output(cmd, text=True, stderr=subprocess.DEVNULL)
-    except subprocess.CalledProcessError:
+        return set(git_paths(root, *args))
+    except GitScanError:
         return set()
-    return {l.strip() for l in out.splitlines() if l.strip()}
 
 
-def resolve_base(root: Path, base_ref: str | None) -> str | None:
-    if not base_ref:
-        return None
-    for cand in (base_ref, f"origin/{base_ref}"):
+def resolve_base(
+    root: Path, base_ref: str | None, base_sha: str | None = None
+) -> str | None:
+    """diff 的 base commit（與 HEAD 的 merge-base）；算不出來時為 None，不改用其他 commit。
+
+    `base_sha` 是 provider 直接給的 commit，優先於 ref 名稱。本機的同名分支可能早已過期，
+    所以 `origin/<base_ref>` 優先。
+    """
+    if base_sha:
+        candidates = [base_sha]
+    else:
+        candidates = [f"origin/{base_ref}", base_ref] if base_ref else []
+    for cand in candidates:
         try:
-            sha = subprocess.check_output(
-                ["git", "-C", str(root), "rev-parse", "--verify", "-q", f"{cand}^{{commit}}"],
-                text=True, stderr=subprocess.DEVNULL).strip()
-        except subprocess.CalledProcessError:
-            continue
-        if not sha:
+            sha = git_output(root, "rev-parse", "--verify", "-q", f"{cand}^{{commit}}")
+        except GitScanError:
             continue
         try:
-            mb = subprocess.check_output(
-                ["git", "-C", str(root), "merge-base", sha, "HEAD"],
-                text=True, stderr=subprocess.DEVNULL).strip()
-        except subprocess.CalledProcessError:
-            mb = ""
-        return mb or sha
+            return git_output(
+                root, "merge-base", sha.decode("ascii").strip(), "HEAD"
+            ).decode("ascii").strip()
+        except GitScanError:
+            return None
     return None
+
+
+def change_base(ctx: RuleContext) -> str | None:
+    """本次變更的 base commit；checkout 看不到這個 PR 的變更時為 None，規則須回報未評估。"""
+    if ctx.provider and not ctx.changes_known:
+        return None
+    return resolve_base(ctx.repo_root, ctx.pr_base_ref, ctx.pr_base_sha)

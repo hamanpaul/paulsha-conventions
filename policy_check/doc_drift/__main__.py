@@ -5,6 +5,7 @@ import argparse
 import sys
 
 from policy_check.doc_drift import engine
+from policy_check.report import printable
 
 
 def main(argv=None) -> int:
@@ -30,9 +31,9 @@ def main(argv=None) -> int:
         print(f"ERROR {exc}", file=sys.stderr)
         return 2
     for line in fails:
-        print(f"FAIL {line}")
+        print(printable(f"FAIL {line}"))
     for line in warns:
-        print(f"WARN {line}")
+        print(printable(f"WARN {line}"))
     return 1 if fails else 0
 
 

@@ -17,14 +17,15 @@ import subprocess
 from policy_check.rules.base import RuleContext, RuleResult, Status
 from policy_check.rules.registry import register
 from policy_check.rules._doc_scope import configured_doc_paths, matches_doc_path
-from policy_check.rules._doc_links import git_tracked, resolve_base
+from policy_check.rules._doc_links import change_base, git_tracked
+from policy_check.rules._git import git_call
 from policy_check.rules import _fact_extract as fe
 
 
 def _git_show(root, rev: str, rel: str):
     try:
         return subprocess.check_output(
-            ["git", "-C", str(root), "show", f"{rev}:{rel}"],
+            **git_call(root, "show", f"{rev}:./{rel}"),
             text=True, stderr=subprocess.DEVNULL)
     except subprocess.CalledProcessError:
         return None
@@ -110,12 +111,13 @@ class R25DocCoverage:
                                   f"doc_coverage extractor failed: {exc}")
             facts_to_check = head_file_facts | cli_facts
         else:  # changed
-            base = resolve_base(root, ctx.pr_base_ref)
+            base = change_base(ctx)
             if not base:
                 return RuleResult(
                     self.rule_id, Status.WARN,
                     "doc_coverage mode=changed but no base ref is resolvable; "
-                    "omission gate skipped (no diff context).")
+                    "omission gate skipped (no diff context).",
+                    unevaluated_part="facts added by this change")
             base_files = git_tracked(root, base)
             base_file_facts: set[str] = set()
             for source in file_sources:

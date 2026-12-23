@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import re
 
-from policy_check.rules.base import RuleContext, RuleResult, Status
+from policy_check.rules.base import RuleContext, RuleResult, Status, not_evaluated
 from policy_check.rules.registry import register
 
 
@@ -27,12 +27,8 @@ class R10PrTitle:
                 exempt_label=self.exempt_label,
             )
 
-        if not ctx.pr_title:
-            return RuleResult(
-                rule_id=self.rule_id,
-                status=Status.PASS,
-                message="No PR title provided; treat as non-PR context.",
-            )
+        if ctx.pr_title is None:
+            return not_evaluated(self.rule_id, "PR context (title)")
 
         title = ctx.pr_title.strip()
         if self._conventional_title_pattern.match(title):

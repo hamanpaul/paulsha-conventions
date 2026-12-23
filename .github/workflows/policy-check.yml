@@ -2,7 +2,15 @@ name: policy-check
 
 on:
   pull_request:
+    # labeled/unlabeled：補上或移除豁免 label 後要重評；edited：PR 標題／內文／base 改動
+    # 也是規則輸入。只用預設的三種 type 時，修好之後 check 仍會停在紅燈。
+    types: [opened, synchronize, reopened, edited, labeled, unlabeled]
   workflow_dispatch:
+
+# 同一個 PR 只保留最新一次評估，避免較舊的 labels 快照較晚結束而蓋掉新結果。
+concurrency:
+  group: policy-check-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
 
 permissions:
   contents: read

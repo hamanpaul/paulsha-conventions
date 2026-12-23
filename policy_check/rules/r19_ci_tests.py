@@ -25,7 +25,16 @@ _CI_TEST_COMMAND = re.compile(
     r"|go\s+test|cargo\s+test|ctest|make\s+test",
     re.IGNORECASE,
 )
-_SHELL_SEPARATOR = re.compile(r"\s*(?:&&|\|\||;)\s*")
+# One command between unquoted ``&&`` / ``||`` / ``;``.  Quoted text stays whole, so
+# neither ``-k "a; b"`` nor ``echo "a; pytest; b"`` is cut into a fake command; an
+# unbalanced quote falls through to the last alternative and is left for shlex to reject.
+_SHELL_COMMAND = re.compile(
+    r"""(?:\\.|"(?:\\.|[^"\\])*"|'[^']*'|(?<!&)&(?!&)|(?<!\|)\|(?!\|)|[^;&|])+""",
+    re.DOTALL,
+)
+# How engines up to 1.0.19 split a script: inside quotes and at line continuations too.
+_RELEASED_SEPARATOR = re.compile(r"&&|\|\||;|\\\n")
+_CONTINUED_LINE = re.compile(r"(?<!\\)(?:\\\\)*\\$")
 _INSTALL_COMMAND = re.compile(
     r"^(?:(?:sudo|command)\s+)*(?:"
     r"(?:python(?:3(?:\.\d+)?)?\s+-m\s+)?pip(?:3)?\s+install"
@@ -36,6 +45,23 @@ _INSTALL_COMMAND = re.compile(
     r")\b",
     re.IGNORECASE,
 )
+_ASSIGNMENT = re.compile(r"[A-Za-z_][A-Za-z0-9_]*=.*", re.DOTALL)
+_PYTHON = re.compile(r"python(?:3(?:\.\d+)?)?")
+_PYTEST = frozenset({"pytest", "py.test"})
+_TEST_MODULES = frozenset({"pytest", "unittest"})
+
+# Forms that run a test command R-19 cannot vouch for: ``uv run`` and a shell script.  Add
+# another launcher when a real repository needs it, not to chase shell syntax.
+_SHELLS = frozenset({"bash", "sh"})
+# These print or search their arguments, so a script quoted there never runs.
+_TEXT_COMMANDS = frozenset({"echo", "printf", "grep"})
+# uv options that consume the next token; without this, ``uv run --with pytest ruff`` would
+# look like a test run.  A missing entry can turn FAIL into WARN or the reverse, never PASS.
+_UV_VALUE_OPTIONS = frozenset({
+    "-C", "-p", "-w",
+    "--directory", "--env-file", "--extra", "--from", "--group", "--no-group", "--only-group",
+    "--package", "--project", "--python", "--with", "--with-editable", "--with-requirements",
+})
 _STEP_OUTPUT_REFERENCE = re.compile(
     r"\bsteps\.([A-Za-z_][A-Za-z0-9_-]*)\.outputs(?:\.|\b)"
 )
@@ -46,6 +72,7 @@ class _WorkflowFinding:
     workflow: str
     kind: str
     detail: str
+    location: str = ""
 
 
 def _has_test_suite(ctx: RuleContext) -> bool:
@@ -76,9 +103,30 @@ def _strip_shell_comment(line: str) -> str:
             continue
         if char in ("'", '"'):
             quote = char
-        elif char == "#":
+        elif char == "#" and (index == 0 or line[index - 1] in " \t\n;&|()"):
             return line[:index]
     return line
+
+
+def _logical_lines(run: str) -> list[str]:
+    """Lines grouped with their trailing-backslash continuations, the joints kept in place.
+
+    A comment never continues.
+    """
+    lines: list[str] = []
+    pending = ""
+    for raw_line in run.splitlines():
+        line = pending + raw_line
+        if _CONTINUED_LINE.search(line) and _strip_shell_comment(line) == line:
+            pending = line + "\n"
+            continue
+        lines.append(line)
+        pending = ""
+    return [*lines, pending] if pending else lines
+
+
+def _unfold(command: str) -> str:
+    return command.replace("\\\n", "")
 
 
 def _command_tokens(command: str) -> list[str]:
@@ -88,27 +136,28 @@ def _command_tokens(command: str) -> list[str]:
         return []
     while tokens and (tokens[0] in {"!", "sudo", "command"}):
         tokens.pop(0)
-    while tokens and re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*=.*", tokens[0]):
+    while tokens and _ASSIGNMENT.fullmatch(tokens[0]):
         tokens.pop(0)
     return tokens
 
 
-def _command_runs_tests(command: str) -> bool:
-    if _INSTALL_COMMAND.match(command.strip()):
-        return False
-    tokens = _command_tokens(command)
+def _is_test_module(arguments: list[str]) -> bool:
+    return len(arguments) >= 2 and arguments[0] == "-m" and arguments[1] in _TEST_MODULES
+
+
+def _tokens_run_tests(tokens: list[str]) -> bool:
     if not tokens:
         return False
     executable = tokens[0].lower()
     arguments = [token.lower() for token in tokens[1:]]
 
-    if executable in {"pytest", "py.test"}:
+    # A path names the same interpreter (``.venv/bin/python``, ``$VENV/bin/pytest``).  Only
+    # these two families: ``./make`` or ``tools/go`` may well be a repository's own script.
+    basename = executable.rsplit("/", 1)[-1].removesuffix(".exe")
+    if basename in _PYTEST:
         return True
-    if executable in {"python", "python3"} or re.fullmatch(r"python3\.\d+", executable):
-        return len(arguments) >= 2 and arguments[0] == "-m" and arguments[1] in {
-            "pytest",
-            "unittest",
-        }
+    if _PYTHON.fullmatch(basename):
+        return _is_test_module(arguments)
     if executable == "unittest":
         return bool(arguments) and arguments[0] == "discover"
     if executable in {"npm", "pnpm", "yarn"}:
@@ -118,19 +167,70 @@ def _command_runs_tests(command: str) -> bool:
     return executable == "ctest"
 
 
+def _command_runs_tests(command: str) -> bool:
+    if _INSTALL_COMMAND.match(command.strip()):
+        return False
+    return _tokens_run_tests(_command_tokens(command))
+
+
+def _launcher_wraps_tests(tokens: list[str]) -> bool:
+    """Whether ``uv run`` or a shell script wraps a command R-19 would accept on its own."""
+    if not tokens:
+        return False
+    launcher = tokens[0].rsplit("/", 1)[-1]
+    rest = tokens[1:]
+    if launcher in _SHELLS:
+        while rest and (rest[0].startswith("-") or rest[0] == "pipefail"):
+            if re.fullmatch(r"-[A-Za-z]*c", rest[0]):
+                script = rest[1] if len(rest) > 1 else ""
+                return _run_has_test_command(script) or _run_has_unsupported_form(script)
+            rest = rest[1:]
+        return False
+    if launcher != "uv" or "run" not in rest:
+        return False
+    rest = rest[rest.index("run") + 1:]
+    while rest and not _is_test_module(rest) and rest[0].startswith("-"):
+        rest = rest[2:] if rest[0] in _UV_VALUE_OPTIONS else rest[1:]
+    return _tokens_run_tests(rest) or _is_test_module(rest)
+
+
+def _released_engine_accepted(command: str, tokens: list[str]) -> bool:
+    """Whether the split used up to 1.0.19 finds a test command that parsing does not.
+
+    ``su ci -c "a; pytest; b"`` or an unknown wrapper with ``pytest`` on a continuation line
+    used to pass.  Unless the command is known to install or print its arguments, dropping
+    it to "no tests" would turn a valid workflow red on upgrade.
+    """
+    if "install" in tokens or "add" in tokens:
+        return False
+    if tokens and tokens[0] in _TEXT_COMMANDS and "$(" not in command:
+        return False
+    return any(_command_runs_tests(part) for part in _RELEASED_SEPARATOR.split(command))
+
+
+def _shell_commands(run: str) -> list[str]:
+    return [
+        command
+        for line in _logical_lines(run)
+        for command in _SHELL_COMMAND.findall(_strip_shell_comment(line))
+    ]
+
+
 def _run_has_test_command(run: str) -> bool:
-    for raw_line in run.splitlines() or [run]:
-        line = _strip_shell_comment(raw_line).strip()
-        if not line:
-            continue
-        if any(_command_runs_tests(part) for part in _SHELL_SEPARATOR.split(line)):
+    return any(_command_runs_tests(_unfold(command)) for command in _shell_commands(run))
+
+
+def _run_has_unsupported_form(run: str) -> bool:
+    for command in _shell_commands(run):
+        tokens = _command_tokens(_unfold(command))
+        if _launcher_wraps_tests(tokens) or _released_engine_accepted(command, tokens):
             return True
     return False
 
 
-def _run_has_legacy_test_match(run: str) -> bool:
+def _has_legacy_test_match(lines: list[str]) -> bool:
     """Recognize only the old comment/install false positives in parsed runs."""
-    for raw_line in run.splitlines() or [run]:
+    for raw_line in lines:
         clean_line = _strip_shell_comment(raw_line)
         if _INSTALL_COMMAND.match(clean_line.strip()) and _CI_TEST_COMMAND.search(clean_line):
             return True
@@ -193,25 +293,44 @@ def _workflow_findings(workflow: Path) -> tuple[list[_WorkflowFinding], bool]:
                 continue
             run = step["run"]
             has_test = _run_has_test_command(run)
-            legacy_match = _run_has_legacy_test_match(run)
-            if not has_test and not legacy_match:
+            unsupported = not has_test and _run_has_unsupported_form(run)
+            legacy_match = _has_legacy_test_match(run.splitlines())
+            continued_install = not legacy_match and _has_legacy_test_match(
+                [_unfold(line) for line in _logical_lines(run)]
+            )
+            if not (has_test or unsupported or legacy_match or continued_install):
                 continue
             step_label = str(step.get("name") or step.get("id") or f"step[{step_index}]")
             location = f"{workflow.name}:{job_name}/{step_label}"
+            condition = ""
+            if "if" in step:
+                condition = "帶 if 條件，gate 可能為條件式。"
+                if _step_is_high_risk(step, step_ids):
+                    condition += " 可被靜默跳過的高風險樣式。"
+            if unsupported:
+                findings.append(
+                    _WorkflowFinding(
+                        workflow.name,
+                        "unsupported",
+                        f"{location} 的測試指令包在 R-19 不解析的 launcher 或引號內的腳本"
+                        "（unsupported）：未確認實際測試執行，也不代表沒有測試。"
+                        "可辨識形式見 README 的 R-19 說明。"
+                        + (f" 此 step {condition}" if condition else ""),
+                        location,
+                    )
+                )
+                continue
             if not has_test:
                 findings.append(
                     _WorkflowFinding(
                         workflow.name,
-                        "bypass",
+                        "continued-install" if continued_install else "bypass",
                         f"{location} 僅命中註解或安裝行，未確認實際測試執行；下一版將轉 FAIL。",
                     )
                 )
                 continue
-            has_condition = "if" in step
-            if has_condition:
-                detail = f"{location} 的測試 step 帶 if 條件，gate 可能為條件式。"
-                if _step_is_high_risk(step, step_ids):
-                    detail += " 可被靜默跳過的高風險樣式。"
+            if condition:
+                detail = f"{location} 的測試 step {condition}"
                 findings.append(_WorkflowFinding(workflow.name, "conditional", detail))
             else:
                 findings.append(_WorkflowFinding(workflow.name, "actual", location))
@@ -264,25 +383,49 @@ class R19CiRunsTests:
 
         workflow_dir = ctx.repo_root / ".github" / "workflows"
         actual, warnings = _workflow_running_tests(ctx)
+        if actual:
+            # A recognised test command elsewhere already answers the question.
+            warnings = [
+                finding
+                for finding in warnings
+                if finding.kind not in {"unsupported", "continued-install"}
+            ]
         staged_warnings = [
             finding
             for finding in warnings
-            if finding.kind in {"bypass", "conditional", "parse-fallback"}
+            if finding.kind
+            in {"bypass", "conditional", "continued-install", "parse-fallback", "unsupported"}
         ]
         if staged_warnings or (actual and warnings):
             report_warnings = warnings if actual else staged_warnings
             detail = "\n".join(f"- {finding.detail}" for finding in report_warnings)
+            unsupported = [
+                finding.location for finding in report_warnings if finding.kind == "unsupported"
+            ]
+            # In the message, not only the detail: annotations show the message alone.
+            note = (
+                " Unsupported command form, test execution was NOT confirmed: "
+                f"{', '.join(unsupported)}."
+                if unsupported
+                else ""
+            )
             if _strict_mode(ctx):
                 return RuleResult(
                     rule_id=self.rule_id,
                     status=Status.FAIL,
-                    message="R-19 strict mode rejected a bypass-prone or conditional test gate.",
+                    message=(
+                        "R-19 strict mode rejected a bypass-prone, conditional or "
+                        f"unsupported test gate.{note}"
+                    ),
                     detail=detail,
                 )
             return RuleResult(
                 rule_id=self.rule_id,
                 status=Status.WARN,
-                message="R-19 detected a test gate that may be bypassed or was not parsed reliably.",
+                message=(
+                    "R-19 detected a test gate that may be bypassed or was not parsed "
+                    f"reliably.{note}"
+                ),
                 detail=detail,
             )
         if actual:
@@ -290,15 +433,18 @@ class R19CiRunsTests:
             return RuleResult(
                 rule_id=self.rule_id,
                 status=Status.PASS,
-                message=f"Test suite is executed in CI workflow: {workflows}",
+                message=(
+                    f"Test command recognised in CI workflow: {workflows} "
+                    "(static match, not evidence that the tests ran)."
+                ),
             )
 
         return RuleResult(
             rule_id=self.rule_id,
             status=Status.FAIL,
             message=(
-                "tests/ contains test files but no .github/workflows/* "
-                "workflow runs them (expected e.g. pytest / unittest / npm test)."
+                "tests/ contains test files but no .github/workflows/* workflow has a "
+                "recognised test command (expected e.g. pytest / unittest / npm test)."
                 if workflow_dir.is_dir()
                 else "tests/ contains test files but no .github/workflows/* workflow runs them."
             ),

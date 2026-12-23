@@ -3,7 +3,7 @@ from __future__ import annotations
 from fnmatch import fnmatch
 
 from policy_check.rules._doc_scope import is_canonical_doc
-from policy_check.rules.base import RuleContext, RuleResult, Status
+from policy_check.rules.base import RuleContext, RuleResult, Status, not_evaluated
 from policy_check.rules.registry import register
 
 
@@ -20,6 +20,19 @@ class R18DocsSync:
                 message=f"R-18 exempted by label: {self.exempt_label}",
                 exempt_label=self.exempt_label,
             )
+        if not ctx.changes_known:
+            if ctx.has_pr_context:
+                return RuleResult(
+                    rule_id=self.rule_id,
+                    status=Status.WARN,
+                    message=(
+                        "PR context is present but this checkout cannot show the PR's change "
+                        "set (shallow clone, missing base, or HEAD is not the PR) — not evaluated."
+                    ),
+                    unevaluated_part="PR change set",
+                )
+            return not_evaluated(self.rule_id, "PR diff context")
+
         code_paths = ctx.config.get("code_paths") or []
         has_code_change = any(
             any(changed_file and fnmatch(changed_file, pattern) for pattern in code_paths)

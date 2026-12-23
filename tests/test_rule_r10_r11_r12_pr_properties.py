@@ -58,10 +58,10 @@ def test_r10_pr_title_skip_on_exempt_label(tmp_path):
     assert result.exempt_label == "policy-exempt:pr-title"
 
 
-def test_r10_pr_title_pass_when_non_pr_context(tmp_path):
+def test_r10_pr_title_not_evaluated_without_pr_context(tmp_path):
     result = get_rule("R-10").check(make_ctx(tmp_path, pr_title=None))
 
-    assert result.status == Status.PASS
+    assert result.is_not_evaluated
 
 
 def test_r10_pr_title_fail_on_non_conventional_title(tmp_path):
@@ -71,10 +71,10 @@ def test_r10_pr_title_fail_on_non_conventional_title(tmp_path):
     assert "conventional commit" in result.message
 
 
-def test_r11_pr_body_checklist_pass_when_non_pr_context(tmp_path):
+def test_r11_pr_body_checklist_not_evaluated_without_pr_context(tmp_path):
     result = get_rule("R-11").check(make_ctx(tmp_path, pr_body=None))
 
-    assert result.status == Status.PASS
+    assert result.is_not_evaluated
 
 
 def test_r11_pr_body_checklist_skip_with_wip_label(tmp_path):
@@ -107,10 +107,10 @@ def test_r11_pr_body_checklist_fail_on_unchecked_checkbox(tmp_path):
     assert "unchecked" in result.message
 
 
-def test_r12_branch_source_pass_when_non_pr_context(tmp_path):
+def test_r12_branch_source_not_evaluated_without_pr_context(tmp_path):
     result = get_rule("R-12").check(make_ctx(tmp_path, pr_base_ref=None, pr_head_ref=None))
 
-    assert result.status == Status.PASS
+    assert result.is_not_evaluated
 
 
 def test_r12_branch_source_skip_on_exempt_label(tmp_path):

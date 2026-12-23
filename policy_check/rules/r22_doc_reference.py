@@ -5,10 +5,7 @@ from fnmatch import fnmatch
 from policy_check.rules.base import RuleContext, RuleResult, Status
 from policy_check.rules.registry import register
 from policy_check.rules._doc_scope import configured_doc_paths, matches_doc_path
-from policy_check.rules._doc_links import (
-    git_tracked as _git_tracked,
-    resolve_base as _resolve_base,
-)
+from policy_check.rules._doc_links import change_base, git_tracked as _git_tracked
 from policy_check.doc_drift import refs as dd_refs
 from policy_check.doc_drift import symbols as dd_symbols
 from policy_check.doc_drift import drift as dd_drift
@@ -55,7 +52,11 @@ class R22DocReference:
         doc_paths = configured_doc_paths(config)
         allow = (config.get("doc_reference") or {}).get("allow", [])
         head_files = _git_tracked(root)
-        base = _resolve_base(root, ctx.pr_base_ref)
+        base = change_base(ctx)
+        # 沒有 base 就看不出這次刪了哪些 symbol，只剩路徑／連結的快照檢查。
+        gaps = [] if base else ["symbols removed by this change"]
+        if ctx.uncommitted:
+            gaps.append("uncommitted changes")
         base_files = _git_tracked(root, base) if base else set()
 
         removed_ids: set = set()
@@ -103,9 +104,20 @@ class R22DocReference:
         if fails:
             return RuleResult(self.rule_id, Status.FAIL,
                               f"docs contain {len(fails)} dangling reference(s) introduced by this change.",
-                              detail="\n".join(fails[:20]))
+                              detail="\n".join(fails[:20]), unevaluated_part=", ".join(gaps) or None)
         if warns:
-            return RuleResult(self.rule_id, Status.WARN,
-                              f"docs contain {len(warns)} pre-existing dangling reference(s) (advisory).",
-                              detail="\n".join(warns[:20]))
+            if base:
+                message = f"docs contain {len(warns)} pre-existing dangling reference(s) (advisory)."
+            else:
+                gaps.insert(0, "whether dangling references are new")
+                message = (f"docs contain {len(warns)} dangling reference(s); whether this change "
+                           "introduced them was not evaluated (no base commit).")
+            return RuleResult(self.rule_id, Status.WARN, message,
+                              detail="\n".join(warns[:20]), unevaluated_part=", ".join(gaps) or None)
+        if gaps:
+            # 有 PR context 卻缺這部分，會漏掉本該擋下的懸空引用，不能只當成通過。
+            return RuleResult(self.rule_id,
+                              Status.WARN if ctx.has_pr_context else Status.PASS,
+                              f"No dangling doc reference found, but not evaluated: {', '.join(gaps)}.",
+                              unevaluated_part=", ".join(gaps))
         return RuleResult(self.rule_id, Status.PASS, "No dangling doc references detected.")

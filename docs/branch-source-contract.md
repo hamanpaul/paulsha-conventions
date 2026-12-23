@@ -44,8 +44,8 @@ issue-id 建議放在 slug 開頭，但不是 R-12 必填欄位。
 | feature/Bad_Name 或 fix/Bad_Name（已啟用） | 任意來源 | FAIL，不落入 outside-scope |
 
 worktree head 不含前綴，只配對 slug；feature/example 與 fix/example 都要求
-wt/example/task。缺少 PR base/head 的非 PR context、GitLab provider、真實
-`policy-exempt:branch-name` label 的既有 PASS／NA／SKIP 語意不變。
+wt/example/task。GitLab provider 維持 NA，真實 `policy-exempt:branch-name` label 維持
+SKIP。缺少 PR base/head 時自 v1.0.20 起回報 skip（not evaluated），不再是 PASS。
 
 其他 base 仍維持 applicability 行為，例如 develop、release/1.0，及**未啟用**
 fix 時的 fix/example，R-12 顯示 outside scope。這不表示已驗證該類分支。
@@ -57,6 +57,8 @@ fix 時的 fix/example，R-12 顯示 outside scope。這不表示已驗證該類
 
 CLI 建立 PR context 時，實際 GitHub event 的 labels 優先；`labels: []` 也是
 已知值，會壓過命令列 `--pr-labels`。CLI labels 只在沒有 event label 值時 fallback。
+自 v1.0.20 起，reusable workflow 會另外讀取 PR 當下的 labels 取代 event 快照（快照可能
+早於補上的 label）；讀不到時沿用快照，報告抬頭註明實際來源。
 因此在 workflow 裡注入 `policy-exempt:branch-name` 不是正式命名支援，也不能
 當作已生效的豁免。此變更保留優先序，沒有擴大 CLI 覆蓋權。
 

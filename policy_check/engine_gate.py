@@ -85,9 +85,16 @@ def format_report_header(engine_version: EngineVersion) -> str:
     return f"Engine: policy-check {engine_version.value} ({engine_version.source})"
 
 
-def check(policy_version: str, pr_labels: Optional[Iterable[str]] = None) -> GateResult:
+def check(
+    policy_version: str,
+    pr_labels: Optional[Iterable[str]] = None,
+    selected_version: Optional[str] = None,
+) -> GateResult:
     """Startup gate: compare the running engine's own version against the
-    repo's declared policy_version.
+    repo's declared policy_version, or against `selected_version` when the
+    caller chose an engine from outside the repo. That choice replaces the
+    pin for this run only and no label can relax it: the running engine must
+    be exactly the version that was asked for.
 
     - Match (after PEP 440 normalization) -> pass.
     - Mismatch with a `release:*` PR label present -> warn (same convention
@@ -98,6 +105,18 @@ def check(policy_version: str, pr_labels: Optional[Iterable[str]] = None) -> Gat
       labels (fail-closed; never silently skipped).
     """
     engine_version = resolve_engine_version()
+    if selected_version is not None:
+        if _normalized_version(engine_version.value) != _normalized_version(selected_version):
+            raise EngineVersionError(
+                f"engine {selected_version} was selected for this run but the running "
+                f"policy-check engine is {engine_version.value} ({engine_version.source})"
+            )
+        return GateResult(
+            "pass",
+            f"running engine {engine_version.value} ({engine_version.source}) was selected "
+            f"externally; the repository declares policy_version {policy_version}.",
+            engine_version,
+        )
     if _normalized_version(engine_version.value) == _normalized_version(policy_version):
         return GateResult(
             "pass",

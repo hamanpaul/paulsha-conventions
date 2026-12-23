@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import re
 
-from policy_check.rules.base import RuleContext, RuleResult, Status
+from policy_check.rules.base import RuleContext, RuleResult, Status, not_adopted
 from policy_check.rules.r13_agent_files_exist import AGENT_FILES
 from policy_check.rules.registry import register
 
@@ -17,6 +17,8 @@ class R14AgentFilesVersion:
     exempt_label = None
 
     def check(self, ctx: RuleContext) -> RuleResult:
+        if not ctx.adopted:
+            return not_adopted(self.rule_id)
         agent_files_cfg = ctx.config.get("agent_files") or {}
         mode = agent_files_cfg.get("mode", "copy") if isinstance(agent_files_cfg, dict) else "copy"
         if mode == "symlink":

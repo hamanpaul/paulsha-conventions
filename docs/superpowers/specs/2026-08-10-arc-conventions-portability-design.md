@@ -6,7 +6,7 @@
 
 ## 背景
 
-要把本引擎導入 ARC 公司環境（內網 GitLab `vcs-sw2.arcadyan.com.tw`，無外網），對外發行身分暫定 `arc-conventions`。第一個目標 repo 是 `mcu/ti/ot-ti-mirror`。
+要把本引擎導入 ARC 公司環境（內網 GitLab，無外網），對外發行身分暫定 `arc-conventions`。第一個目標 repo 是 `mcu/ti/ot-ti-mirror`。
 
 已驗證的現況：
 

@@ -304,9 +304,9 @@ def test_r08_validates_the_manifest_even_if_context_config_is_stale(tmp_path):
     "overrides,expected",
     [
         ({"provider": "gitlab", "base": "main", "head": "arbitrary"}, Status.PASS),
-        ({"base": None, "head": None}, Status.PASS),
-        ({"base": None, "head": "arbitrary"}, Status.PASS),
-        ({"base": "main", "head": None}, Status.PASS),
+        ({"base": None, "head": None}, "not evaluated"),
+        ({"base": None, "head": "arbitrary"}, "not evaluated"),
+        ({"base": "main", "head": None}, "not evaluated"),
         ({"head": "arbitrary", "labels": (_EXEMPT,)}, Status.SKIP),
     ],
 )
@@ -315,7 +315,10 @@ def test_r12_retains_gitlab_missing_pr_and_exemption_semantics(
 ):
     context = _context(tmp_path, branch_source=branch_source, **overrides)
     result = R12BranchSource().check(context)
-    assert result.status == expected
+    if expected == "not evaluated":
+        assert result.is_not_evaluated
+    else:
+        assert result.status == expected
     if expected == Status.SKIP:
         assert result.exempt_label == _EXEMPT
     if branch_source is None:

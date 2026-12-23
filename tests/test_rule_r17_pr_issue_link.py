@@ -29,8 +29,15 @@ def get_rule(rule_id: str):
     return loaded[rule_id]
 
 
-def test_r17_pass_when_non_pr_context(tmp_path):
+def test_r17_not_evaluated_without_pr_context(tmp_path):
     result = get_rule("R-17").check(make_ctx(tmp_path, pr_body=None))
+
+    assert result.is_not_evaluated
+    assert "not evaluated" in result.message
+
+
+def test_r17_empty_body_in_pr_context_is_evaluated(tmp_path):
+    result = get_rule("R-17").check(make_ctx(tmp_path, pr_body=""))
 
     assert result.status == Status.PASS
 
@@ -72,9 +79,9 @@ def test_r17_pass_on_closing_keyword(tmp_path, body: str):
     assert result.status == Status.PASS, result.message
 
 
-def test_r17_fail_when_issue_referenced_without_closing_keyword(tmp_path):
+def test_r17_reference_without_closing_keyword_is_advisory(tmp_path):
     body = "## Summary\nrelated to #12, see also #34"
     result = get_rule("R-17").check(make_ctx(tmp_path, pr_body=body))
 
-    assert result.status == Status.FAIL
+    assert result.status == Status.WARN
     assert "closing keyword" in result.message.lower()

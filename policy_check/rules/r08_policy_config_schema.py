@@ -3,12 +3,15 @@ from __future__ import annotations
 import re
 from pathlib import PurePosixPath
 
-from policy_check.rules.base import RuleContext, RuleResult, Status
+from policy_check.rules.base import RuleContext, RuleResult, Status, not_adopted
 from policy_check import config as policy_config
 from policy_check.rules.registry import register
 
 # conventions_engine.repo 須為 'owner/repo'（空字串 = 未設/NA sentinel，放行）
 _ENGINE_REPO_RE = re.compile(r"^[\w.-]+/[\w.-]+$")
+# GitLab 專案可有多層 group。只在 pip mode 放行：workflow mode 的 R-23 以此值比對
+# GitHub `uses:`，多一段路徑會讓真實 pin 靜默變成不適用。
+_NESTED_ENGINE_REPO_RE = re.compile(r"^[\w.-]+(?:/[\w.-]+)+$")
 
 
 def _is_repo_relative_path(value: object, *, allow_dot: bool = True) -> bool:
@@ -30,6 +33,10 @@ class R08PolicyConfigSchema:
     _valid_tiers = {"shareable", "work", "personal"}
 
     def check(self, ctx: RuleContext) -> RuleResult:
+        if not ctx.adopted:
+            return self._schema_failure(
+                "external project config", ctx.config
+            ) or not_adopted(self.rule_id)
         try:
             resolution = policy_config.resolve(ctx.repo_root)
         except policy_config.ConfigError as exc:
@@ -39,15 +46,24 @@ class R08PolicyConfigSchema:
                 message=str(exc),
             )
 
-        path = resolution.path
-        data = resolution.data
+        failure = self._schema_failure(resolution.path.name, resolution.data)
+        if failure is not None:
+            return failure
+        warning = resolution.warning
+        return RuleResult(
+            rule_id=self.rule_id,
+            status=Status.WARN if warning else Status.PASS,
+            message=warning or f"{resolution.path.name} schema is valid for R-08.",
+        )
+
+    def _schema_failure(self, name: str, data: dict) -> RuleResult | None:
         try:
             policy_config.branch_source_prefixes(data)
         except policy_config.ConfigError as exc:
             return RuleResult(
                 rule_id=self.rule_id,
                 status=Status.FAIL,
-                message=f"{path.name}: {exc}",
+                message=f"{name}: {exc}",
             )
 
         missing = [key for key in self._required_keys if key not in data]
@@ -55,7 +71,7 @@ class R08PolicyConfigSchema:
             return RuleResult(
                 rule_id=self.rule_id,
                 status=Status.FAIL,
-                message=f"{path.name} missing required keys: {missing}",
+                message=f"{name} missing required keys: {missing}",
             )
 
         profile = data["policy_profile"]
@@ -176,11 +192,15 @@ class R08PolicyConfigSchema:
                     status=Status.FAIL,
                     message="conventions_engine.mode must be one of ['workflow', 'pip']",
                 )
-            if isinstance(repo, str) and repo != "" and not _ENGINE_REPO_RE.match(repo):
+            repo_form = _NESTED_ENGINE_REPO_RE if mode == "pip" else _ENGINE_REPO_RE
+            if isinstance(repo, str) and repo != "" and not repo_form.match(repo):
                 return RuleResult(
                     rule_id=self.rule_id,
                     status=Status.FAIL,
-                    message="conventions_engine.repo must be 'owner/repo' form (no trailing slash or extra path segment)",
+                    message=(
+                        "conventions_engine.repo must be 'owner/repo' form (no trailing slash or "
+                        "extra path segment; nested GitLab groups need conventions_engine.mode: pip)"
+                    ),
                 )
 
         # 驗證 doc_paths：若存在，須為 list[str]
@@ -348,9 +368,4 @@ class R08PolicyConfigSchema:
                     return RuleResult(rule_id=self.rule_id, status=Status.FAIL,
                                       message=f"auto_build.{key} must be a list of strings")
 
-        warning = resolution.warning
-        return RuleResult(
-            rule_id=self.rule_id,
-            status=Status.WARN if warning else Status.PASS,
-            message=warning or f"{path.name} schema is valid for R-08.",
-        )
+        return None

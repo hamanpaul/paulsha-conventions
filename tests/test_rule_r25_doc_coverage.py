@@ -238,6 +238,19 @@ def test_r25_changed_mode_with_base_ignores_cli_tree(tmp_path):
     assert res.status == Status.PASS
 
 
+def test_r25_changed_mode_reads_the_base_of_a_repo_in_a_subdirectory(tmp_path):
+    extra = "doc_coverage:\n  mode: changed\n  targets: [\"README.md\"]\n" + _RPC_SRC
+    _init_repo(tmp_path)
+    _write(tmp_path, "sub/.paul-project.yml", _cfg_text(extra))
+    _write(tmp_path, "sub/svc.py", 'if method == "session.close":\n    pass\n')
+    _write(tmp_path, "sub/README.md", "# d\n")
+    base = _commit(tmp_path, "base")
+    _write(tmp_path, "sub/README.md", "# e\n")
+    _commit(tmp_path, "head")
+    res = get_rule().check(make_ctx(tmp_path / "sub", base=base))
+    assert res.status == Status.PASS, res.detail
+
+
 def test_r25_malformed_cli_command_fails_not_crash(tmp_path):
     extra = (
         "doc_coverage:\n  mode: all\n  targets: [\"README.md\"]\n"

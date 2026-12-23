@@ -78,6 +78,34 @@ jobs:
       - name: Install policy engine
         run: python -m pip install --disable-pip-version-check ".policy-engine"
 
+      # The event payload's labels are a snapshot taken when the run was triggered, so an
+      # exemption label added a moment later is missing from it. Read the current labels
+      # once, in a step of its own: the token never reaches the policy engine or any
+      # command it runs. Best effort by design — a private repository whose token has no
+      # pull-request read access falls back to the snapshot, and the report says which
+      # source was used. (Asking for `pull-requests: read` here would instead make every
+      # caller that grants only `contents: read` fail at startup.)
+      - name: Read live PR labels
+        if: github.event.pull_request.number
+        continue-on-error: true
+        shell: bash
+        run: |
+          rm -f "$LABELS_FILE"
+          if ! names="$(gh api --paginate "repos/$PR_REPOSITORY/issues/$PR_NUMBER/labels" --jq '.[].name')"; then
+            echo "::notice title=policy-check::Live PR labels unavailable; using the event snapshot."
+            exit 0
+          fi
+          printf '%s' "$names" | jq -Rs \
+            --argjson number "$PR_NUMBER" \
+            --arg fetched_at "$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
+            '{pull_number: $number, fetched_at: $fetched_at, labels: (split("\n") | map(select(length > 0)))}' \
+            > "$LABELS_FILE"
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR_REPOSITORY: ${{ github.repository }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          LABELS_FILE: ${{ runner.temp }}/policy-pr-labels.json
+
       - name: Run policy check
         run: |
           bash .policy-engine/.github/actions/policy-check/run.sh \
@@ -91,3 +119,4 @@ jobs:
           GITHUB_PR_LABELS: ${{ join(github.event.pull_request.labels.*.name, ',') }}
           GITHUB_BASE_REF: ${{ github.base_ref }}
           GITHUB_HEAD_REF: ${{ github.head_ref }}
+          POLICY_PR_LABELS_FILE: ${{ runner.temp }}/policy-pr-labels.json
