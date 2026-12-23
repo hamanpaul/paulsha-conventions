@@ -11,7 +11,7 @@ The system SHALL provide a public `hamanpaul/new-project-template` repository th
 
 #### Scenario: Template contains required policy skeleton files
 - **WHEN** a maintainer inspects `hamanpaul/new-project-template`
-- **THEN** the repository includes `.paul-project.yml`, `README.md`, `CHANGELOG.md`, `VERSION`, `CLAUDE.md`, `AGENTS.md`, `GEMINI.md`, `.github/copilot-instructions.md`, and `.github/workflows/policy-check.yml`
+- **THEN** the repository includes `.project-policy.yml`, `README.md`, `CHANGELOG.md`, `changelog.d/`, `VERSION`, `CLAUDE.md`, `AGENTS.md`, `GEMINI.md`, `.github/copilot-instructions.md`, `.github/workflows/policy-check.yml`, `.claude/settings.json`, and `.pre-commit-config.yaml`
 
 #### Scenario: Template repository is marked as a GitHub template
 - **WHEN** a maintainer checks the repository settings for `hamanpaul/new-project-template`
@@ -29,6 +29,17 @@ The template MUST connect generated repositories to `hamanpaul/paulsha-conventio
 #### Scenario: Generated repository passes local policy validation
 - **WHEN** a maintainer creates a smoke-test repository from `hamanpaul/new-project-template` and fills only project-specific metadata
 - **THEN** `python3 -m policy_check --repo .` passes in the generated repository
+
+### Requirement: Template runs the policy engine before the pull request
+The template MUST provide a local gate, shared by a Claude Code `Stop` hook and a `pre-commit` hook, that runs `policy_check --worktree` and holds no rules of its own. CI MUST remain the authority.
+
+#### Scenario: A rule fails on uncommitted changes
+- **WHEN** the working tree contains a change that fails a policy rule and an agent tries to finish or anyone runs `git commit`
+- **THEN** the gate blocks and names the failing rules, and the `Stop` hook blocks at most once per turn
+
+#### Scenario: The engine cannot run
+- **WHEN** the engine is missing, has a version other than the declared `policy_version`, or crashes
+- **THEN** the gate lets the user continue and visibly warns that nothing was checked
 
 ### Requirement: Generated repositories validate the rollout end to end
 The rollout MUST be proven with a generated smoke-test repository before the template is treated as ready for wider adoption.
