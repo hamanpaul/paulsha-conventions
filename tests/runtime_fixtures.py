@@ -43,6 +43,22 @@ OLD_PREFLIGHT = (
     "print('old preflight: ' + json.dumps(sys.argv[1:]))\n"
     "print('PREFLIGHT PASS')\n"
 )
+# What `exec` did up to 1.0.19: the manifest's pin, no selection line, and every
+# option handed to the release as it came.
+OLD_EXECUTE = '''
+def _execute(root, repo, forwarded):
+    release, _manifest = select_release(root, repo)
+    python = str(_venv_python(release / "venv"))
+    manifest = str(release / "artifact" / "manifest.json")
+    os.execve(
+        python,
+        [python, "-I", "-m", "policy_check.preflight", "--repo", str(repo),
+         "--installed-manifest", manifest, *forwarded],
+        {k: v for k, v in os.environ.items() if k not in {"PYTHONPATH", "PYTHONHOME"}},
+    )
+
+
+'''
 
 
 def package_files(source: Path, prefix: str) -> dict[str, bytes]:
@@ -108,6 +124,12 @@ def add_release(
         runtime / "runtime_manager.py",
         expected_repository=distribution["engine_repo"],
     )
+    if not manager.supports_external_selection(version):
+        vendored = runtime / "runtime_manager.py"
+        before, main, after = vendored.read_text(encoding="utf-8").rpartition(
+            'if __name__ == "__main__":\n'
+        )
+        vendored.write_text(before + OLD_EXECUTE.lstrip() + main + after, encoding="utf-8")
     shutil.copy2(sources / "verification.py", runtime / "runtime_verifier.py")
     manifest = {
         "schema_version": 1,
@@ -201,13 +223,18 @@ def fake_runtime(root: Path, version: str, distribution: dict[str, str]) -> Path
     launcher.parent.mkdir(parents=True)
     launcher.write_text('#!/usr/bin/env bash\nprintf "%s\\n" "launched: $0" "$@"\n')
     launcher.chmod(0o755)
-    manifest = root / "current" / "artifact" / "manifest.json"
+    release = root / "releases" / version
+    manifest = release / "artifact" / "manifest.json"
     manifest.parent.mkdir(parents=True)
+    (release / "VERIFIED").touch()
+    (root / "current").symlink_to(f"releases/{version}")
     manifest.write_text(
         json.dumps(
             {
                 "policy_version": version,
                 "repository": distribution["engine_repo"],
+                "release_tag": f"v{version}",
+                "release_commit": "c" * 40,
                 "distribution": distribution,
             }
         ),

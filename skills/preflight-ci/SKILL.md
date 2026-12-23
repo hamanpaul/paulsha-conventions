@@ -80,11 +80,13 @@ engine is a failure, never a substitute.
   `PREFLIGHT PASS (override: X; repo pins Y)`. That is not the pinned gate: do
   not report it as one.
 - **Source**: detected from the target's `conventions_engine.repo`, its
-  `reusable-policy-check.yml` workflow reference, or a GitLab
-  `include: project: <group>/<name>-conventions`. No reference means the running
-  distribution. A source installed as another distribution is run through that
-  distribution's own launcher. Conflicting references are an error. Name one with
-  `--conventions-source` (installed distribution name, `owner/repo`, or https URL).
+  `reusable-policy-check.yml` workflow reference, or a GitLab `include` of
+  `paulsha-conventions`, `arc-conventions`, or an installed distribution. No
+  reference means the running distribution. A source installed as another
+  distribution is run through that distribution's own launcher. References that
+  conflict or contain a CI variable are an error; settle it with
+  `--conventions-source` (installed distribution name, `owner/repo`, or https
+  URL), which must be one of the declared sources.
 - **Not installed**: install that release bundle, or add `--fetch-engine` to allow
   a verified checkout of the exact release tag. Nothing is fetched because a
   target repository merely declares a source; name it with `--conventions-source`.

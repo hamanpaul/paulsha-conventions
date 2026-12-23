@@ -175,14 +175,16 @@ distribution version/RECORD payload 全部相符。
 到最新版或較舊版。bootstrap launcher 本身由 active release 提供，但它只負責
 載入共用 verifier 與 selector；真正執行的 engine/skill/manifest identity 仍由
 上述 exact version 決定。安裝較舊的 bundle 會連帶啟用它，而 1.0.20 之前的
-launcher 不認得本節的選項；此時以 `policy-runtime-bundle activate --version`
-切回最新已安裝版本即可，不影響各 repo 依 pin 選到的版本。
+launcher 不認得本節的選項；selector 列出的安裝指令因此以
+`policy-runtime-bundle activate --version` 切回原本的 active release，自行安裝時
+也應如此。這不影響各 repo 依 pin 選到的版本。
 
 ### 選擇輸出
 
 每次執行在各 gate 之前印一行 `selection:`，含來源、精確版本、artifact 種類
 （`installed-bundle`／`source-checkout`／`cache@<sha>`／`pip`）與來源、版本各自的
-選擇依據。版本號相同但來源不同的 artifact 以此行的來源 URL 與 commit 區分。
+選擇依據。版本號相同但來源不同的 artifact 以此行的來源 URL 與 commit 區分。執行者
+（引擎或另一 distribution 的 launcher）早於 1.0.20 時，由交棒的 launcher 代印。
 
 ### 外部指定版本
 
@@ -198,18 +200,29 @@ repo 內容。刻意不提供環境變數：殘留的 export 會靜默蓋過每�
 |---|---|
 | 沒有任何來源宣告 | 使用 launcher 所屬 distribution，並註明此依據 |
 | 宣告單一來源 | 使用該來源 |
-| 宣告兩個以上不同來源 | 報錯，逐一列出證據位置 |
-| `--conventions-source` 與宣告矛盾 | 報錯 |
+| 宣告兩個以上不同來源 | 報錯，逐一列出證據位置；可用 `--conventions-source` 指定其中之一 |
+| include 指向引擎但路徑含 CI 變數 | 報錯，須以 `--conventions-source` 指明 |
+| `--conventions-source` 不在宣告之中 | 報錯 |
 
 宣告只讀三處：manifest 的 `conventions_engine.repo`、`.github/workflows/` 內引用
 `<owner>/<repo>/.github/workflows/reusable-policy-check.yml` 的 `uses:`，以及
-`.gitlab-ci.yml` 的 `include: project:`（專案名以 `-conventions` 結尾，支援多層 <!-- doc-drift-ignore -->
-group）。宣告只含 repository path、不含 host；實際使用的 host 見 selection 行。
+`.gitlab-ci.yml` 頂層 `include` 的 `project`、`component` 與 `remote`（支援多層 <!-- doc-drift-ignore -->
+group）。include 只在專案名為 `paulsha-conventions`、`arc-conventions` 或與執行中、
+已安裝的 distribution 同名時才算引擎來源，因此 `devops/coding-conventions` 之類的
+專案不受影響。路徑比對不分大小寫；`run: |` 等 block scalar 內的文字不算宣告。
+宣告只含 repository path、不含 host；實際使用的 host 見 selection 行。
 
-來源是另一個 distribution 時，在本 runtime root 的同層目錄、`XDG_DATA_HOME` 與
+launcher 沒有 YAML parser，以逐行方式讀取。經 anchor 或折行寫成的引用由 1.0.20 起
+的引擎以 YAML 再讀一次並照同一規則處理；repo pin 更舊的引擎時，這種寫法不會被發現。
+
+來源是另一個 distribution 時，在本 runtime root 及其同層目錄、`XDG_DATA_HOME` 與
 `~/.local/share` 尋找 manifest 身分相符的 runtime，並執行**它自己的** launcher，
-由它以自己的 anchor 驗證自己；本 manager 的信任範圍不因此擴大。找不到時列出前置
-條件，找到多個時列出路徑並停止。
+由它以自己的 anchor 驗證自己；本 manager 的信任範圍不因此擴大。目標 repo 內或任何
+git work tree 內（以 git 管理的 HOME 除外）的目錄一律不採用，否則 clone 下來的 repo
+可以自帶「runtime」。找不到時列出前置條件，找到多個時列出路徑並停止。
+
+`PSC_CONVENTIONS_ROOT` 指向另一個 distribution 的 runtime 時，`policy-preflight` 會
+在 stderr 註明，並改到本 distribution 的預設位置尋找自己的 release。
 
 ### 版本未安裝時
 
@@ -222,6 +235,9 @@ group）。宣告只含 repository path、不含 host；實際使用的 host 見
 3. 記錄版本與 SHA 的對應。日後 tag 指向不同 commit 時拒絕執行。
 
 已安裝的 release 一律優先於 cache；已安裝但驗證失敗時直接 FAIL，不改用 cache。
+未安裝，而 repo 的 policy-check workflow 以完整 SHA pin 了引擎時，只有該 commit 的
+`VERSION` 等於所求版本才採用；以 tag pin 或版本不符時改依上述步驟取得。多個程序同時
+首次取得同一版本時共用一份 cache，先完成者的內容同樣經過驗證。
 cache 不寫入 runtime root，也不改變 active release。`--fetch-engine --offline`
 只用既有 cache，不執行任何可連網命令，缺漏時 FAIL 並指出來源與版本。
 
@@ -230,7 +246,9 @@ cache 不寫入 runtime root，也不改變 active release。`--fetch-engine --o
 
 ### 未導入 conventions 的 repo
 
-目標 repo 沒有 manifest 時須指定版本；設定來自內建最小設定（`flat` profile）或
+目標 repo 沒有 manifest 時須指定版本，且 `--repo` 須為 repo 根目錄：在子目錄執行會
+報錯並指出根目錄，因為找不到 manifest 不代表該 repo 未導入。設定來自內建最小設定
+（`flat` profile）或
 `--project-config` 指定的外部檔案（schema 同 `.project-policy.yml`；其
 `policy_version` 視同 pin）。不會在目標 repo 寫入任何檔案。只檢查導入產物的
 R-08、R-13、R-14 回報 not evaluated，其餘規則照常判定。未宣告 step 時須加

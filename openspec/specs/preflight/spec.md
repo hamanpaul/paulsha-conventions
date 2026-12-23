@@ -116,7 +116,13 @@ cache。缺 artifact 時 MUST 明示 repo/SHA/version 並 exit 1。
 full SHA，再以同一 exact-SHA cache 契約取得 checkout。此路徑的 key MUST 另含 host，
 checkout 的 `VERSION` MUST 等於 X.Y.Z；版本與 SHA 的對應 MUST 留存供 offline 使用，
 之後 tag 解析出不同 SHA 時 MUST FAIL。與 `--offline` 併用時 MUST 只使用既有 cache。
-未給此選項時 MUST NOT 為取得未安裝的版本而連網。
+未給此選項時，除 repo 自己的 workflow 所 pin 的 full SHA 外，MUST NOT 為取得未安裝的
+版本而連網。
+
+使用者指定版本或傳入 `--fetch-engine` 時，resolver SHALL 依序採用已安裝的該版本、
+workflow pin 的 full SHA（僅在其 checkout 的 `VERSION` 等於所求版本時）、上述 tag
+checkout；workflow pin 無法解析或版本不符 MUST NOT 阻擋其餘途徑。多個程序同時建立同一
+cache artifact 時，未搶先者 MUST 驗證並使用已存在的 artifact，不得因此失敗。
 
 #### Scenario: verified cache offline 通過
 - **WHEN** offline cache 的 manifest digest、repo、SHA、tree、HEAD 與 clean status 全部一致
@@ -146,6 +152,19 @@ checkout 的 `VERSION` MUST 等於 X.Y.Z；版本與 SHA 的對應 MUST 留存�
 - **WHEN** `--fetch-engine --offline` 但該來源與版本沒有 cache
 - **THEN** engine gate FAIL（exit 1），訊息指出來源與版本，且不執行 network-capable command
 
+#### Scenario: 所求版本等於 pin，但 workflow pin 無法使用
+- **WHEN** `policy-check.yml` 以 tag pin 引擎，或其 SHA 的 `VERSION` 不等於
+  `policy_version`，且使用者傳入 `--fetch-engine`
+- **THEN** resolver 使用已安裝的該版本，或該版本 tag 的已驗證 checkout
+
+#### Scenario: 所求版本已安裝
+- **WHEN** 使用者傳入 `--conventions-version`，該版本已安裝，且 workflow 以 SHA pin 引擎
+- **THEN** resolver 使用已安裝的 release，且不執行 network-capable command
+
+#### Scenario: 同時首次取得同一版本
+- **WHEN** 多個程序以 `--fetch-engine` 同時取得尚未快取的同一版本
+- **THEN** 每個程序都使用同一份通過驗證的 cache
+
 #### Scenario: release tag 已移動
 - **WHEN** remote 的 tag 解析結果與先前記錄的 SHA 不同
 - **THEN** engine gate FAIL，不使用新舊任一 commit
@@ -163,10 +182,17 @@ preflight SHALL 以下列順序決定版本：`--conventions-version`、manifest
 以明確訊息說明；作為 repo 自己的 pin 時 SHALL 維持可用。
 
 來源 SHALL 由目標 repo 的 `conventions_engine.repo`、workflow 對
-`reusable-policy-check.yml` 的 `uses:`，以及 GitLab `include: project:`
-（`-conventions` 結尾，含多層 group）識別。沒有宣告時 SHALL 使用執行中 distribution
-並註明；兩個以上不同來源，或 `--conventions-source` 與宣告矛盾時 MUST 報錯並列出
-證據，不得擇一。目標 repo 的宣告本身 MUST NOT 觸發 fetch 或執行該來源的程式碼。
+`reusable-policy-check.yml` 的 `uses:`，以及 GitLab 頂層 `include` 的 `project`、
+`component` 或 `remote`（含多層 group）識別。Include MUST 只在專案名為
+`paulsha-conventions`、`arc-conventions` 或與執行中、已安裝的 distribution 同名時視為
+引擎來源；其他專案、註解與 block scalar 內的文字 MUST NOT 影響選擇。Repository path
+的比對 MUST 不分大小寫。逐行讀取看不到的引用（anchor、折行）MUST 由引擎以 YAML parser
+補讀並適用相同規則。
+
+沒有宣告時 SHALL 使用執行中 distribution 並註明。兩個以上不同來源，或引用含 CI 變數
+而無法判定時，未指定 `--conventions-source` MUST 報錯並列出證據，不得擇一；指定值為
+宣告的來源之一時 SHALL 採用它，不在宣告之中時 MUST 報錯。目標 repo 的宣告本身
+MUST NOT 觸發 fetch 或執行該來源的程式碼。
 
 #### Scenario: 明確版本與 pin 不同
 - **WHEN** repo pin 為 Y，使用者傳入 `--conventions-version X`
@@ -178,7 +204,17 @@ preflight SHALL 以下列順序決定版本：`--conventions-version`、manifest
 
 #### Scenario: 來源宣告互相衝突
 - **WHEN** 目標 repo 的 workflow 與 GitLab include 指向不同來源
-- **THEN** preflight 報錯並列出每個來源的檔案與行號
+- **THEN** preflight 報錯並列出每個來源的檔案與行號；以 `--conventions-source` 指定
+  其中之一時照該來源執行
+
+#### Scenario: 無關的 conventions 專案
+- **WHEN** GitLab include 引用 `devops/coding-conventions`，或 `run: |` 內的文字含
+  `uses: x/y/.github/workflows/reusable-policy-check.yml@v1`
+- **THEN** 來源選擇不受影響
+
+#### Scenario: include 路徑含 CI 變數
+- **WHEN** include 為 `project: $GROUP/arc-conventions` 且未指定來源
+- **THEN** preflight 報錯並要求 `--conventions-source`，不宣稱 repo 沒有宣告來源
 
 #### Scenario: 只有宣告、未安裝的來源
 - **WHEN** 目標 repo 宣告未安裝的來源，且使用者只傳入 `--fetch-engine`
@@ -193,13 +229,18 @@ preflight SHALL 能在不於目標 repo 寫入任何檔案的前提下檢查沒�
 設定來自內建最小設定（`flat` profile），或 `--project-config` 指定、schema 與
 `.project-policy.yml` 相同的外部檔案；外部檔案的 `policy_version` 視同 pin。設定
 MUST 以明確的 CLI 選項傳給 policy engine。只檢查導入產物的 R-08、R-13、R-14 MUST
-回報 not evaluated，MUST NOT 回報 pass；其餘規則 SHALL 照常判定。repo 已有 manifest
-時 `--project-config` MUST 報錯。直接執行 `policy_check --repo` 而 repo 沒有 manifest
-時 SHALL 維持 configuration error。
+回報 not evaluated，MUST NOT 回報 pass；其餘規則 SHALL 照常判定。沒有 manifest 的
+目標 MUST 為 git repo 根目錄；為子目錄時 MUST 報錯並指出根目錄，不得視為未導入。
+`--project-config` 為空值，或 repo 已有 manifest 時 MUST 報錯。直接執行
+`policy_check --repo` 而 repo 沒有 manifest 時 SHALL 維持 configuration error。
 
 #### Scenario: 內建最小設定
 - **WHEN** repo 沒有 manifest，使用者傳入 `--conventions-version X --policy-only`
 - **THEN** policy gate 以 X 執行，輸出列出 R-08、R-13、R-14 not evaluated，repo 內容不變
+
+#### Scenario: 在已導入 repo 的子目錄執行
+- **WHEN** `--repo` 指向沒有自己 manifest 的子目錄，無論是否指定版本
+- **THEN** preflight 非零結束並指出 repo 根目錄，不執行任何 gate
 
 #### Scenario: 外部設定宣告 steps
 - **WHEN** `--project-config` 的檔案宣告 `preflight.steps`

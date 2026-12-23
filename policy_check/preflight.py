@@ -12,7 +12,7 @@ import tempfile
 import time
 from dataclasses import dataclass, replace
 from pathlib import Path, PurePosixPath
-from typing import Any, Mapping, Sequence
+from typing import Any, Iterator, Mapping, Sequence
 from urllib.parse import urlsplit
 
 import yaml
@@ -507,7 +507,9 @@ def _source_engine(
         raise PreflightUsageError("conventions_engine must be a mapping")
     configured_repo = engine_config.get("repo") if isinstance(engine_config, dict) else None
     engine_repo = _identity().engine_repo
-    if configured_repo and configured_repo != engine_repo:
+    if configured_repo and not runtime_manager.same_repository(
+        str(configured_repo), engine_repo
+    ):
         raise PreflightGateError(
             "source engine disagrees with conventions_engine.repo: "
             f"distribution={engine_repo!r}, repo declared={configured_repo!r}"
@@ -596,7 +598,7 @@ def _workflow_pin(repo_root: Path, config: Mapping[str, Any]) -> tuple[str, str]
     if uses_ref != engine_ref:
         raise PreflightGateError("workflow uses ref and policy_engine_ref do not match")
     configured = (config.get("conventions_engine") or {}).get("repo")
-    if configured and configured != engine_repo:
+    if configured and not runtime_manager.same_repository(str(configured), engine_repo):
         raise PreflightGateError("workflow engine repo disagrees with conventions_engine.repo")
     return engine_repo, engine_ref
 
@@ -723,6 +725,10 @@ def _populate_cache(
         artifact = _hosted_cache_dir(cache_dir, url) / sha
         remote = f"{url}.git"
     if artifact.exists():
+        # Possibly published by another process after the caller looked.
+        verified = _verify_cache(artifact, engine_repo, sha, url)
+        if verified is not None:
+            return verified
         raise PreflightGateError(
             f"invalid cache artifact already exists for {engine_repo}@{sha}; remove it explicitly"
         )
@@ -767,7 +773,13 @@ def _populate_cache(
             + "\n",
             encoding="utf-8",
         )
-        os.replace(temp_root, artifact)
+        try:
+            os.replace(temp_root, artifact)
+        except OSError:
+            # Another process published the same commit first. Its rename was atomic
+            # too, so that copy is complete and is verified below like our own.
+            if not artifact.is_dir():
+                raise
     verified = _verify_cache(artifact, engine_repo, sha, url)
     if verified is None:
         raise PreflightGateError("new engine cache failed verification")
@@ -1009,7 +1021,7 @@ def _resolve_engine(
         return _pip_engine(installed)
     engine_repo, sha = _workflow_pin(repo_root, config)
     own_repo = _identity().engine_repo
-    if engine_repo != own_repo:
+    if not runtime_manager.same_repository(engine_repo, own_repo):
         # A target repository must not be able to make this machine fetch and run
         # code from a repository of its choosing.
         raise PreflightGateError(
@@ -1081,6 +1093,61 @@ def _load_config(repo_root: Path, project_config: Path | None) -> dict[str, Any]
         return None
 
 
+def _yaml_documents(path: Path) -> list[yaml.Node | None]:
+    """Composed, not loaded: GitLab's own tags have no constructor, and nodes keep
+    their line. A file no YAML parser accepts yields nothing; the line-based
+    reading of it still counts.
+    """
+    try:
+        text = path.read_text(encoding="utf-8")
+        return list(yaml.compose_all(text, Loader=yaml.SafeLoader))
+    except (OSError, UnicodeError, yaml.YAMLError):
+        return []
+
+
+def _yaml_mapping(node: yaml.Node | None) -> dict[str, yaml.Node]:
+    if not isinstance(node, yaml.MappingNode):
+        return {}
+    return {
+        key.value: value for key, value in node.value if isinstance(key, yaml.ScalarNode)
+    }
+
+
+def _parsed_references(
+    repo_root: Path, config: Mapping[str, Any] | None, manifest_name: str
+) -> Iterator[runtime_manager.Reference]:
+    """The source references the line-based selector looks for, as YAML has them."""
+    engine = (config or {}).get("conventions_engine")
+    if isinstance(engine, dict) and engine.get("repo"):
+        yield manifest_name, "conventions_engine.repo", str(engine["repo"])
+
+    workflows = repo_root / ".github" / "workflows"
+    for path in sorted(workflows.iterdir()) if workflows.is_dir() else ():
+        if path.suffix not in {".yml", ".yaml"} or not path.is_file():
+            continue
+        if b"reusable-policy-check" not in path.read_bytes():
+            continue
+        for document in _yaml_documents(path):
+            for job in _yaml_mapping(_yaml_mapping(document).get("jobs")).values():
+                uses = _yaml_mapping(job).get("uses")
+                if isinstance(uses, yaml.ScalarNode):
+                    line = uses.start_mark.line + 1
+                    yield f".github/workflows/{path.name}:{line}", "uses", uses.value.strip()
+
+    for document in _yaml_documents(repo_root / ".gitlab-ci.yml"):
+        include = _yaml_mapping(document).get("include")
+        entries = include.value if isinstance(include, yaml.SequenceNode) else [include]
+        for entry in entries:
+            found = _yaml_mapping(entry)
+            if isinstance(entry, yaml.ScalarNode) and "://" in entry.value:
+                found = {"remote": entry}
+            for key in ("project", "component", "remote"):
+                value = found.get(key)
+                if isinstance(value, yaml.ScalarNode):
+                    line = value.start_mark.line + 1
+                    yield f".gitlab-ci.yml:{line}", f"include {key}", value.value.strip()
+
+
 def _engine_request(
     args: argparse.Namespace,
     repo_root: Path,
@@ -1089,11 +1156,14 @@ def _engine_request(
 ) -> EngineRequest:
     """Decide source and version, or hand the run to the source's own launcher."""
     adopted = config is not None and project_config is None
+    explicit = (
+        not adopted
+        or args.fetch_engine
+        or args.conventions_version is not None
+        or args.conventions_source is not None
+    )
     own = runtime_manager.own_source()
     runtime_root = _deployed_root() or runtime_manager._default_root()
-    source = runtime_manager.resolve_source(
-        repo_root, args.conventions_source, own, runtime_root, project_config
-    )
     pin = None
     if config is not None:
         name = (
@@ -1102,20 +1172,19 @@ def _engine_request(
             else f"--project-config {project_config.name}"
         )
         pin = (str(config.get("policy_version") or ""), name)
-        engine = config.get("conventions_engine")
-        configured = engine.get("repo") if isinstance(engine, dict) else None
-        # The selector reads declarations without a YAML parser; whatever only the
-        # real parser can see must stop the run, not be ignored.
-        if configured and configured != source.source.repo:
-            raise PreflightUsageError(
-                f"{name} declares conventions_engine.repo {configured!r}, but the "
-                f"selected source is {source.source.label()} ({source.basis})"
-            )
+    source = runtime_manager.resolve_source(
+        repo_root,
+        args.conventions_source,
+        own,
+        runtime_root,
+        project_config,
+        _parsed_references(repo_root, config, pin[1] if pin else ""),
+    )
     if not source.own:
-        runtime = runtime_manager.find_runtime(source.source, runtime_root)
+        runtime = runtime_manager.find_runtime(source.source, runtime_root, repo_root)
         if runtime is not None:
             runtime_manager.delegate(
-                runtime, repo_root, args, _launcher_arguments(args), pin[0] if pin else None
+                runtime, repo_root, source, pin, args, _launcher_arguments(args)
             )
         if not (source.explicit and args.fetch_engine):
             raise PreflightUsageError(
@@ -1127,6 +1196,8 @@ def _engine_request(
                 source,
                 source=replace(source.source, url=f"{base}/{source.source.repo}"),
             )
+    elif explicit:
+        runtime_root = runtime_manager.own_root(runtime_root, own)
     version = runtime_manager.choose_version(
         args.conventions_version,
         pin,
@@ -1136,15 +1207,7 @@ def _engine_request(
         ),
     )
     runtime_manager.require_external_selection_support(version)
-    return EngineRequest(
-        source,
-        version,
-        runtime_root,
-        explicit=not adopted
-        or args.fetch_engine
-        or args.conventions_version is not None
-        or args.conventions_source is not None,
-    )
+    return EngineRequest(source, version, runtime_root, explicit)
 
 
 def _launcher_arguments(args: argparse.Namespace) -> list[str]:
@@ -1181,8 +1244,8 @@ def _uses_designated_engine(
     config: Mapping[str, Any],
     request: EngineRequest,
 ) -> bool:
-    """Whether the repository's own engine reference, or the calling skill or launcher,
-    already designates the requested engine.
+    """Whether the calling skill or launcher, or the target being the engine's own
+    checkout, already designates the requested engine.
 
     Always true without an external choice, even if resolving it then fails: a
     mismatch against the pin must never quietly turn into another engine.
@@ -1198,22 +1261,56 @@ def _uses_designated_engine(
         )
     if not version.adopted or version.override or _deployed_root() is not None:
         return False
-    engine = config.get("conventions_engine")
-    if isinstance(engine, dict) and engine.get("mode") == "pip":
-        return _version_matches(_installed_version(), version.version)
-    if (repo_root / ".github" / "workflows" / "policy-check.yml").is_file():
-        return True
-    return _self_engine(repo_root, config) is not None
+    try:
+        return _self_engine(repo_root, config) is not None
+    except PreflightGateError:
+        return False
+
+
+def _workflow_pinned_engine(
+    args: argparse.Namespace,
+    repo_root: Path,
+    config: Mapping[str, Any],
+    request: EngineRequest,
+    cache_dir: Path,
+) -> tuple[EngineIdentity | None, str]:
+    """The engine the repository's workflow pins if it is the requested one, else why not."""
+    version = request.version
+    engine_config = config.get("conventions_engine")
+    if (
+        not version.adopted
+        or version.override
+        or args.engine_source
+        or _deployed_root() is not None
+        or (isinstance(engine_config, dict) and engine_config.get("mode") == "pip")
+        or not (repo_root / ".github" / "workflows" / "policy-check.yml").is_file()
+    ):
+        return None, ""
+    try:
+        engine = _resolve_engine(
+            repo_root, config, offline=args.offline, cache_dir=cache_dir
+        )
+    except PreflightGateError as exc:
+        return None, str(exc)
+    if _version_matches(engine.version, version.version):
+        return engine, ""
+    return None, (
+        f"{engine.display} is version {engine.version}, not the requested {version.version}"
+    )
 
 
 def _selected_engine(
     args: argparse.Namespace,
     repo_root: Path,
+    config: Mapping[str, Any],
     request: EngineRequest,
     cache_dir: Path,
 ) -> EngineIdentity:
-    """Engine for an external choice: installed first, then the verified cache."""
+    """Engine for an external choice: installed, then the repository's own workflow
+    pin if it is that version, then a verified checkout of the release tag.
+    """
     source, version = request.source, request.version.version
+    unusable = ""
     if source.own:
         installed = _installed_version()
         if not args.engine_source and _version_matches(installed, version):
@@ -1227,12 +1324,18 @@ def _selected_engine(
                 args,
                 _launcher_arguments(args),
             )
-    if not args.fetch_engine:
-        raise PreflightGateError(
-            runtime_manager.missing_engine_message(
-                source.source, version, request.runtime_root
-            )
+        engine, unusable = _workflow_pinned_engine(
+            args, repo_root, config, request, cache_dir
         )
+        if engine is not None:
+            return engine
+    if not args.fetch_engine:
+        message = runtime_manager.missing_engine_message(
+            source.source, version, request.runtime_root
+        )
+        if unusable:
+            message += f"\nThe engine the repository's workflow pins was not used: {unusable}"
+        raise PreflightGateError(message)
     return _fetched_engine(
         source.source, version, offline=args.offline, cache_dir=cache_dir
     )
@@ -1487,10 +1590,12 @@ def main(argv: Sequence[str] | None = None) -> int:
     try:
         project_config = (
             Path(args.project_config).expanduser().resolve()
-            if args.project_config
+            if args.project_config is not None
             else None
         )
         loaded = _load_config(repo_root, project_config)
+        if loaded is None or project_config is not None:
+            runtime_manager.require_unadopted_root(repo_root)
         request = _engine_request(args, repo_root, loaded, project_config)
         config = loaded or {
             "policy_profile": "flat",
@@ -1552,7 +1657,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                     f"{engine.version}, not the requested {args.conventions_version}"
                 )
         else:
-            engine = _selected_engine(args, repo_root, request, cache_dir)
+            engine = _selected_engine(args, repo_root, config, request, cache_dir)
     except PreflightUsageError as exc:
         print(f"PREFLIGHT ERROR: {exc}", file=sys.stderr)
         return 2

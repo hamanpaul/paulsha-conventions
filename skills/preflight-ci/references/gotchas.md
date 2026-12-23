@@ -73,8 +73,9 @@
   release is installed.
 - **Why:** the launcher belongs to the active release. Installing an older bundle
   also activates it, and releases before 1.0.20 do not know these options.
-- **Fix:** `policy-runtime-bundle activate --version <newest installed>`. The
-  active release does not affect which version a repository's pin selects.
+- **Fix:** `policy-runtime-bundle activate --version <newest installed>`; the
+  install command that preflight prints already ends with it. The active release
+  does not affect which version a repository's pin selects.
 
 ## No installed runtime of a declared source
 
@@ -84,6 +85,19 @@
   download, because it would let a repository choose code this machine executes.
 - **Fix:** install that distribution's bundle, or decide to trust it yourself:
   `--conventions-source https://<host>/<group>/<repo> --fetch-engine`.
+- **If it is installed:** a runtime inside a git work tree is ignored on purpose,
+  because a cloned repository could bring its own. Install it elsewhere, for
+  example under `~/.local/share`.
+
+## The target's conventions source is unclear or conflicting
+
+- **Symptom:** `cannot tell which conventions source` or `more than one
+  conventions source`, each with file and line.
+- **Why:** an include path contains a CI variable that only GitLab can expand, or
+  the manifest, workflows, and includes name different engines. Guessing could
+  judge the repository with the wrong rules.
+- **Fix:** pass the intended one with `--conventions-source` for this run, or make
+  the declarations agree. A source the repository does not declare is refused.
 
 ## The fetched engine cannot reach its remote
 

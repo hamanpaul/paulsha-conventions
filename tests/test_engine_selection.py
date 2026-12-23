@@ -3,10 +3,12 @@ from __future__ import annotations
 
 import os
 import re
+import shutil
 from argparse import Namespace
 from pathlib import Path
 
 import pytest
+import yaml
 
 from policy_check import cli, config, engine_gate, preflight
 from policy_check.rules.base import RuleContext, Status
@@ -82,10 +84,82 @@ def _write(repo: Path, files: dict[str, str]) -> Path:
             },
             {},
         ),
+        # Another project that happens to be called "*-conventions" is no engine.
+        ({".gitlab-ci.yml": "include:\n- project: devops/coding-conventions\n  file: lint.yml\n"}, {}),
+        (
+            {".gitlab-ci.yml": "include:\n- project: arc-conventions/lint\n  file: /arc-conventions/a.yml\n- local: ci/arc-conventions/a.yml\n"},
+            {},
+        ),
+        # Text a script writes is not the workflow's own reference; what follows it is.
+        (
+            {
+                ".github/workflows/gen.yml": "jobs:\n  a:\n    steps:\n      - run: |  # writes one\n"
+                "          cat > x.yml <<E\n\n"
+                + "      " + USES.format("a/generated") + "\n          E\n        shell: bash\n"
+                "  b:\n" + USES.format("a/b") + "\n"
+            },
+            {"a/b": [".github/workflows/gen.yml:11 uses"]},
+        ),
+        (
+            {".github/workflows/one.yml": USES.format("Own/Repo"), ".github/workflows/two.yml": USES.format("own/repo")},
+            {"Own/Repo": [".github/workflows/one.yml:1 uses", ".github/workflows/two.yml:1 uses"]},
+        ),
+        (
+            {".github/workflows/flow.yml": "jobs:\n  p: {" + USES.format("a/b").strip() + "}\n"},
+            {"a/b": [".github/workflows/flow.yml:2 uses"]},
+        ),
+        ({".gitlab-ci.yml": 'include:\n- "project": "/g/h/arc-conventions"\n'}, {"g/h/arc-conventions": [".gitlab-ci.yml:2 include project"]}),
+        (
+            {".gitlab-ci.yml": "include:\n- component: $CI_SERVER_FQDN/g/h/arc-conventions/gate@1.0.0\n"},
+            {"g/h/arc-conventions": [".gitlab-ci.yml:2 include component"]},
+        ),
+        (
+            {".gitlab-ci.yml": "include: 'https://gitlab.example.com/g/h/arc-conventions/-/raw/v1/gate.yml'\n"},
+            {"g/h/arc-conventions": [".gitlab-ci.yml:1 include remote"]},
+        ),
+        (
+            {".gitlab-ci.yml": "include:\n- project: $GROUP/arc-conventions\n"},
+            {"$GROUP/arc-conventions": [".gitlab-ci.yml:2 include project"]},
+        ),
     ],
 )
 def test_declared_sources(tmp_path, files, expected):
-    assert manager.declared_sources(_write(tmp_path, files)) == expected
+    repo = _write(tmp_path, files)
+    assert manager.declared_sources(repo) == expected
+    # The YAML reading agrees, so it adds nothing here.
+    manifest = config.config_path(repo)
+    loaded = yaml.safe_load(manifest.read_text()) if manifest.is_file() else {}
+    parsed = list(preflight._parsed_references(repo, loaded, manifest.name))
+    assert manager.declared_sources(repo, parsed=parsed) == expected
+
+
+@pytest.mark.parametrize(
+    ("files", "expected"),
+    [
+        (
+            {
+                ".github/workflows/fold.yml": "jobs:\n  p:\n    uses: >-\n"
+                "      a/b/.github/workflows/reusable-policy-check.yml@v1\n"
+            },
+            {"a/b": [".github/workflows/fold.yml:3 uses"]},
+        ),
+        (
+            {
+                ".gitlab-ci.yml": "spec:\n  inputs: {}\n---\n.gate: &gate\n  - project: g/arc-conventions\n"
+                "    file: gate.yml\ninclude: *gate\nx:\n  script: !reference [.y, script]\n"
+            },
+            {"g/arc-conventions": [".gitlab-ci.yml:5 include project"]},
+        ),
+        # A child pipeline's include does not select this repository's engine.
+        ({".gitlab-ci.yml": "x:\n  trigger:\n    include:\n      - project: g/arc-conventions\n"}, {}),
+        ({".gitlab-ci.yml": "include: [\n", ".github/workflows/a.yml": "reusable-policy-check: {\n"}, {}),
+    ],
+)
+def test_yaml_shows_references_the_lines_hide(tmp_path, files, expected):
+    repo = _write(tmp_path, files)
+    assert manager.declared_sources(repo) == {}
+    parsed = preflight._parsed_references(repo, None, "")
+    assert manager.declared_sources(repo, parsed=parsed) == expected
 
 
 def test_malformed_engine_repo_is_an_error_not_an_absent_declaration(tmp_path):
@@ -123,6 +197,53 @@ def test_declaration_only_yaml_can_see_stops_the_run(tmp_path):
 def test_every_form_of_the_own_source_is_recognised(tmp_path, value):
     choice = manager.resolve_source(tmp_path, value, OWN, tmp_path / "root")
     assert choice.own and choice.explicit and choice.source == OWN
+
+
+def test_letter_case_does_not_make_another_source(tmp_path):
+    _write(tmp_path, {".github/workflows/a.yml": USES.format("HamanPaul/Paulsha-Conventions")})
+    for requested in (None, OWN.repo, f"https://github.com/{OWN.repo.upper()}"):
+        choice = manager.resolve_source(tmp_path, requested, OWN, tmp_path / "root")
+        assert choice.own and choice.source == OWN
+
+
+def test_explicit_source_settles_a_conflict_it_is_part_of(tmp_path):
+    _write(
+        tmp_path,
+        {
+            ".project-policy.yml": f"conventions_engine:\n  repo: {OWN.repo}\n",
+            ".gitlab-ci.yml": f"include:\n- project: {ARC['engine_repo']}\n",
+        },
+    )
+
+    def resolve(requested):
+        return manager.resolve_source(tmp_path, requested, OWN, tmp_path / "root")
+
+    with pytest.raises(manager.RuntimeBundleError, match="choose one of them"):
+        resolve(None)
+    own = resolve(OWN.repo)
+    assert own.own
+    assert f"also refers to {ARC['engine_repo']} (.gitlab-ci.yml:2 include project)" in own.basis
+    assert resolve(ARC["engine_repo"]).source.repo == ARC["engine_repo"]
+    with pytest.raises(manager.RuntimeBundleError, match="contradicts"):
+        resolve("someone/other-conventions")
+
+
+def test_reference_with_a_ci_variable_is_asked_about_not_ignored(tmp_path):
+    _write(tmp_path, {".gitlab-ci.yml": "include:\n- project: $GROUP/arc-conventions\n"})
+
+    def resolve(requested=None):
+        return manager.resolve_source(tmp_path, requested, OWN, tmp_path / "root")
+
+    with pytest.raises(manager.RuntimeBundleError) as error:
+        resolve()
+    assert "$GROUP/arc-conventions (.gitlab-ci.yml:2 include project)" in str(error.value)
+    assert "name it with --conventions-source" in str(error.value)
+    assert resolve(ARC["engine_repo"]).source.repo == ARC["engine_repo"]
+    with pytest.raises(manager.RuntimeBundleError, match="contradicts"):
+        resolve(OWN.repo)
+    # An exact declaration of an engine with that name resolves the variable.
+    _write(tmp_path, {".project-policy.yml": f"conventions_engine:\n  repo: {ARC['engine_repo']}\n"})
+    assert resolve().source.repo == ARC["engine_repo"]
 
 
 def test_same_path_on_another_host_is_another_source(tmp_path):
@@ -217,27 +338,106 @@ def _options(**values):
 
 def test_runtime_discovery_locations_and_ambiguity(tmp_path, monkeypatch):
     root = tmp_path / "opt" / "paulsha-conventions"
+    target = tmp_path / "target"
     arc = manager.EngineSource(ARC["engine_repo"])
-    assert manager.find_runtime(arc, root) is None
+    assert manager.find_runtime(arc, root, target) is None
 
     sibling = fake_runtime(tmp_path / "opt" / "arc-conventions", "9.8.0", ARC)
     fake_runtime(tmp_path / "opt" / "unrelated", "9.8.0", {**ARC, "engine_repo": "x/y"})
     broken = fake_runtime(tmp_path / "opt" / "broken", "9.8.0", ARC)
     (broken / "current/artifact/manifest.json").write_text("{")
-    assert manager.find_runtime(arc, root).root == sibling
+    unverified = fake_runtime(tmp_path / "opt" / "unverified", "9.8.0", ARC)
+    (unverified / "releases/9.8.0/VERIFIED").unlink()
+    copied = fake_runtime(tmp_path / "opt" / "copied", "9.8.0", ARC)
+    (copied / "current").unlink()
+    shutil.copytree(copied / "releases/9.8.0", copied / "current")
+    assert manager.find_runtime(arc, root, target).root == sibling
 
     data_home = tmp_path / "xdg"
     monkeypatch.setenv("XDG_DATA_HOME", str(data_home))
     data_home.mkdir()
     (data_home / "same").symlink_to(sibling)
-    assert manager.find_runtime(arc, root).root == sibling  # one root seen twice
+    assert manager.find_runtime(arc, root, target).root == sibling  # one root seen twice
 
     other = fake_runtime(data_home / "arc-conventions", "9.8.1", ARC)
     with pytest.raises(manager.RuntimeBundleError) as error:
-        manager.find_runtime(arc, root)
+        manager.find_runtime(arc, root, target)
     assert str(sibling) in str(error.value) and str(other) in str(error.value)
-    # From inside one of them, only the other is a candidate.
-    assert manager.find_runtime(arc, sibling).root == other
+
+
+def test_a_repository_cannot_bring_its_own_runtime(tmp_path, monkeypatch):
+    arc = manager.EngineSource(ARC["engine_repo"])
+    root = tmp_path / "proj" / "paulsha-conventions"
+    planted = fake_runtime(tmp_path / "proj" / "planted", "9.8.0", ARC)
+
+    def find(target):
+        return manager.find_runtime(arc, root, target)
+
+    assert find(tmp_path / "elsewhere").root == planted
+    assert find(planted) is None  # the target itself, even without .git
+    assert find(planted.parent) is None
+    assert find(planted / "sub") is None
+    (planted / ".git").touch()  # as in a linked work tree
+    assert find(tmp_path / "elsewhere") is None
+    (planted / ".git").unlink()
+    (planted.parent / ".git").mkdir()
+    assert find(tmp_path / "elsewhere") is None
+
+    # Dotfiles kept in git do not turn an installed runtime into repository content.
+    home = Path.home()
+    (home / ".git").mkdir(parents=True)
+    installed = fake_runtime(home / ".local" / "share" / "arc-conventions", "9.8.0", ARC)
+    assert find(tmp_path / "elsewhere").root == installed
+
+
+def test_root_of_another_distribution_is_not_taken_for_ours(tmp_path, capsys):
+    root = fake_runtime(tmp_path / "opt" / "arc-conventions", "9.8.0", ARC)
+    # It is a runtime of its own distribution, although it is the configured root.
+    found = manager.find_runtime(manager.EngineSource(ARC["engine_repo"]), root, tmp_path / "t")
+    assert found is not None and found.root == root
+
+    default = Path.home() / ".local" / "share" / "paulsha-conventions"
+    assert manager.own_root(root, OWN) == default
+    note = capsys.readouterr().err
+    assert f"{root} is the runtime of {ARC['engine_repo']}" in note and str(default) in note
+    message = manager.missing_engine_message(OWN, "9.8.7", default)
+    assert "installed: none" in message and f"--root {default}" in message
+
+    ours = fake_runtime(tmp_path / "opt" / "ours", "9.8.0", UPSTREAM)
+    for unchanged in (ours, tmp_path / "nothing-here"):
+        assert manager.own_root(unchanged, OWN) == unchanged
+    fake_runtime(default, "9.8.0", ARC)
+    with pytest.raises(manager.RuntimeBundleError, match="set PSC_CONVENTIONS_ROOT"):
+        manager.own_root(default, OWN)
+
+
+def test_target_without_a_manifest_must_be_a_repository_root(tmp_path):
+    repo = tmp_path / "a repo"
+    (repo / "svc").mkdir(parents=True)
+    with pytest.raises(manager.RuntimeBundleError, match="not a git repository"):
+        manager.require_unadopted_root(repo)
+    (repo / ".git").mkdir()
+    manager.require_unadopted_root(repo)
+    with pytest.raises(manager.RuntimeBundleError) as error:
+        manager.require_unadopted_root(repo / "svc")
+    assert f"--repo '{repo}'" in str(error.value)
+
+
+@pytest.mark.parametrize(
+    ("missing", "active", "reactivates"),
+    [("1.0.19", "9.8.0", True), ("1.0.20", "9.8.0", False), ("1.0.18", "1.0.19", False), ("1.0.19", None, False)],
+)
+def test_install_advice_keeps_the_launcher_that_gave_it(tmp_path, missing, active, reactivates):
+    root = tmp_path / "root"
+    if active:
+        fake_runtime(root, active, UPSTREAM)
+    message = manager.missing_engine_message(OWN, missing, root)
+    command = message.splitlines()[1]
+    assert "policy-runtime-bundle extract --archive" in command and "tar " not in command
+    assert f"install.sh --root {root}" in command
+    assert ("activate --version" in command) == reactivates
+    if reactivates:
+        assert command.endswith(f"&& {root}/bin/policy-runtime-bundle activate --version {active}")
 
 
 @pytest.mark.skipif(not hasattr(os, "geteuid"), reason="needs POSIX ownership")
@@ -247,7 +447,7 @@ def test_runtime_owned_by_someone_else_is_ignored(tmp_path, monkeypatch):
         os.chown(runtime, 54321, 54321)
     else:
         monkeypatch.setattr(manager.os, "geteuid", lambda: os.getuid() + 1)
-    assert manager.installed_runtimes(tmp_path / "opt" / "x") == []
+    assert manager.installed_runtimes(tmp_path / "opt" / "x", tmp_path / "target") == []
 
 
 def _delegated(monkeypatch, runtime, options, pin):
@@ -259,15 +459,21 @@ def _delegated(monkeypatch, runtime, options, pin):
 
     monkeypatch.setattr(manager.os, "execve", execve)
     with pytest.raises(SystemExit):
-        manager.delegate(runtime, Path("/repo"), options, ["--offline"], pin)
+        manager.delegate(runtime, Path("/repo"), _choice(runtime), pin, options, ["--offline"])
     return calls[0]
 
 
-def test_delegation_passes_only_what_the_other_launcher_understands(tmp_path, monkeypatch):
+def _choice(runtime):
+    return manager.SourceChoice(runtime.source, "why this source", False, False)
+
+
+def test_delegation_passes_only_what_the_other_launcher_understands(tmp_path, monkeypatch, capsys):
     source = manager.EngineSource(ARC["engine_repo"])
-    new = manager.InstalledRuntime(tmp_path / "new", source, "9.8.0")
-    old = manager.InstalledRuntime(tmp_path / "old", source, "1.0.19")
+    new = manager.InstalledRuntime(fake_runtime(tmp_path / "new", "9.8.0", ARC), source, "9.8.0")
+    old = manager.InstalledRuntime(fake_runtime(tmp_path / "old", "1.0.19", ARC), source, "1.0.19")
+    (old.root / "releases" / "9.8.0").mkdir()
     options = _options(conventions_version="9.8.0", conventions_source="arc-conventions")
+    pin = ("9.8.0", ".project-policy.yml")
 
     path, argv, env = _delegated(monkeypatch, new, options, None)
     assert path == str(tmp_path / "new" / "bin" / "policy-preflight")
@@ -275,19 +481,32 @@ def test_delegation_passes_only_what_the_other_launcher_understands(tmp_path, mo
         "--repo", "/repo", "--offline",
         "--conventions-version=9.8.0", "--conventions-source=arc-conventions",
     ]
-    assert _delegated(monkeypatch, old, options, "9.8.0")[1][1:] == ["--repo", "/repo", "--offline"]
+    assert _delegated(monkeypatch, old, options, pin)[1][1:] == ["--repo", "/repo", "--offline"]
+    # Both the new launcher and a new release run by an old one report for themselves.
+    assert capsys.readouterr().out == ""
+    _delegated(monkeypatch, old, _options(fetch_engine=True), ("1.0.19", pin[1]))
+    assert capsys.readouterr().out == (
+        f"selection: source={ARC['engine_repo']} (why this source) version=1.0.19 "
+        f"(.project-policy.yml policy_version) artifact=installed-bundle v1.0.19@{'c' * 40}\n"
+    )
 
-    for refused, pin in (
-        (options, "9.8.1"),
+    for refused, other in (
+        (options, ("9.8.1", pin[1])),
         (_options(), None),
-        (_options(project_config="x.yml"), "9.8.0"),
+        (_options(project_config="x.yml"), pin),
     ):
         with pytest.raises(manager.RuntimeBundleError, match="only runs the version"):
-            manager.delegate(old, Path("/repo"), refused, [], pin)
+            manager.delegate(old, Path("/repo"), _choice(old), other, refused, [])
+    with pytest.raises(manager.RuntimeBundleError) as error:
+        manager.delegate(
+            old, Path("/repo"), _choice(old), ("1.0.18", pin[1]), _options(fetch_engine=True), []
+        )
+    assert "1.0.18 is not installed" in str(error.value)
+    assert "--fetch-engine is not available: the active release 1.0.19" in str(error.value)
 
     monkeypatch.setattr(manager.os, "environ", env)
     with pytest.raises(manager.RuntimeBundleError, match="tried to hand it on"):
-        manager.delegate(new, Path("/repo"), options, [], None)
+        manager.delegate(new, Path("/repo"), _choice(new), None, options, [])
 
 
 def test_available_versions_are_listed_in_version_order(tmp_path, monkeypatch):

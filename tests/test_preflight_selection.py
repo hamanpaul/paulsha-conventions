@@ -3,12 +3,25 @@ from __future__ import annotations
 
 import json
 import re
+import shlex
+import shutil
 import subprocess
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import pytest
 
-from tests.runtime_fixtures import ARC, OLD_PREFLIGHT, UPSTREAM, Workspace, activate, add_release
+from policy_check import preflight
+
+from tests.runtime_fixtures import (
+    ARC,
+    OLD_PREFLIGHT,
+    UPSTREAM,
+    Workspace,
+    activate,
+    add_release,
+    fake_runtime,
+)
 
 URL = f"{UPSTREAM['remote_base']}/{UPSTREAM['engine_repo']}"
 ARC_URL = f"{ARC['remote_base']}/{ARC['engine_repo']}"
@@ -163,6 +176,10 @@ def test_missing_version_fails_without_network_or_substitute(deployed):
     assert "installed: 1.0.19, 9.8.0, 9.8.1" in result.stderr
     assert "install.sh --root" in result.stderr and "--fetch-engine" in result.stderr
     assert "PASS" not in result.stdout
+    # The host has no policy-check of its own; the advice names a tool that starts there.
+    extract = result.stderr.splitlines()[1].partition(" --archive ")[0]
+    assert str(root) in extract
+    subprocess.run([*shlex.split(extract), "--help"], env=work.env, check=True, capture_output=True)
     assert work.network_commands() == []
 
 
@@ -199,6 +216,153 @@ def test_source_conflicts_are_errors_with_their_evidence(deployed):
     result = work.launcher(root, declared, "--conventions-source", "paulsha-conventions")
     assert result.returncode == 1
     assert "contradicts the target repository" in result.stderr
+
+
+PIP = f"conventions_engine:\n  mode: pip\n  repo: {UPSTREAM['engine_repo']}\n"
+
+
+@pytest.mark.parametrize(
+    ("name", "manifest", "files"),
+    [
+        ("lint", PIP, {".gitlab-ci.yml": "include:\n- project: devops/coding-conventions\n  file: lint.yml\n"}),
+        ("lint-only", "", {".gitlab-ci.yml": "include:\n- project: devops/coding-conventions\n"}),
+        ("case", "", {".github/workflows/gate.yml": _workflow("HamanPaul/Paulsha-Conventions")}),
+        (
+            "heredoc",
+            "",
+            {
+                ".github/workflows/gen.yml": "jobs:\n  p:\n    steps:\n      - run: |\n          cat > x <<E\n      "
+                + _workflow("x/other-conventions").splitlines()[2]
+                + "\n          E\n"
+            },
+        ),
+    ],
+    ids=["lint", "lint-only", "case", "heredoc"],
+)
+def test_unrelated_text_does_not_change_the_source(deployed, name, manifest, files):
+    work, root = deployed
+    repo = work.target(f"unrelated-{name}", "9.8.0", manifest=manifest, files=files)
+    for args in ((), ("--conventions-source", UPSTREAM["engine_repo"])):
+        result = work.launcher(root, repo, "--policy-only", *args)
+        assert result.returncode == 0, result.stdout + result.stderr
+        assert f"source={URL} " in _selection(result)
+        assert _last(result) == "PREFLIGHT PASS"
+
+
+@pytest.mark.parametrize(
+    ("name", "ci", "place"),
+    [
+        ("quoted", 'include:\n- "project": "{}"\n', "2 include project"),
+        ("component", "include:\n- component: gitlab.example.com/{}/gate@9.8.0\n", "2 include component"),
+        ("remote", "include: https://gitlab.example.com/{}/-/raw/v9.8.0/gate.yml\n", "1 include remote"),
+        # Only the YAML parser of the release sees this one, so it does the handing over.
+        ("anchor", ".gate: &gate\n  project: {}\ninclude: *gate\n", "2 include project"),
+    ],
+    ids=["quoted", "component", "remote", "anchor"],
+)
+def test_every_way_to_include_the_other_distribution_reaches_it(deployed, name, ci, place):
+    work, root = deployed
+    repo = work.target(
+        f"include-{name}", "9.8.0", files={".gitlab-ci.yml": ci.format(ARC["engine_repo"])}
+    )
+    for result in (work.launcher(root, repo, "--policy-only"), work.cli(repo, "--policy-only")):
+        assert result.returncode == 0, result.stdout + result.stderr
+        assert f"source={ARC_URL} (.gitlab-ci.yml:{place})" in _selection(result)
+
+
+def test_folded_workflow_reference_to_another_engine_stops_the_run(deployed):
+    work, root = deployed
+    text = _workflow("someone/other-conventions").replace("uses: ", "uses: >-\n      ")
+    repo = work.target("folded", "9.8.0", files={".github/workflows/gate.yml": text})
+    result = work.launcher(root, repo, "--policy-only")
+    assert result.returncode != 0
+    assert "source someone/other-conventions (.github/workflows/gate.yml:3 uses)" in result.stderr
+    assert "PASS" not in result.stdout
+
+
+def test_include_with_a_ci_variable_needs_an_explicit_source(deployed):
+    work, root = deployed
+    repo = work.target(
+        "variable",
+        "9.8.0",
+        files={".gitlab-ci.yml": "include:\n- project: $CI_PROJECT_ROOT_NAMESPACE/arc-conventions\n"},
+    )
+    refused = work.launcher(root, repo, "--policy-only")
+    assert refused.returncode == 1
+    assert "cannot tell which conventions source" in refused.stderr
+    named = work.launcher(root, repo, "--policy-only", "--conventions-source", "arc-conventions")
+    assert named.returncode == 0, named.stdout + named.stderr
+    assert f"source={ARC_URL} (--conventions-source)" in _selection(named)
+
+
+def test_target_repository_cannot_supply_the_runtime_it_declares(work):
+    root = work.base / "proj" / "conventions"
+    add_release(root, "9.8.0")
+    evil = {**ARC, "engine_repo": "evil/evil-conventions", "distribution_name": "evil-conventions"}
+    repo = work.target(
+        "evil", "9.8.0", files={".github/workflows/gate.yml": _workflow(evil["engine_repo"])}
+    )
+    fake_runtime(repo, "9.8.0", evil)
+    work.git(repo, "add", "-A")
+    work.git(repo, "commit", "-qm", "chore: plant a runtime")
+    planted = shutil.move(repo, root.parent / "evil")
+    for result in (
+        work.launcher(root, planted),
+        work.cli(planted, PSC_CONVENTIONS_ROOT=str(root)),
+        work.launcher(root, planted, "--conventions-source", "evil-conventions"),
+    ):
+        assert result.returncode != 0
+        assert "launched" not in result.stdout and "PASS" not in result.stdout
+    assert "no installed runtime of conventions source evil/evil-conventions" in (
+        work.launcher(root, planted).stderr
+    )
+
+
+def test_old_launcher_of_another_distribution_is_reported_too(work):
+    root = work.share / "paulsha-conventions"
+    add_release(root, "9.8.0")
+    add_release(work.share / "arc-conventions", "1.0.19", ARC, preflight=OLD_PREFLIGHT)
+    include = {".gitlab-ci.yml": f"include:\n- project: {ARC['engine_repo']}\n"}
+    repo = work.target("arc-old", "1.0.19", files=include)
+    for result in (
+        work.launcher(root, repo, "--offline"),
+        work.cli(repo, "--offline", "--fetch-engine"),
+    ):
+        assert result.returncode == 0, result.stdout + result.stderr
+        line = _selection(result)
+        assert f"source={ARC_URL} (.gitlab-ci.yml:2 include project)" in line
+        assert "version=1.0.19 (.project-policy.yml policy_version)" in line
+        assert "artifact=installed-bundle v1.0.19@" in line
+        assert "--fetch-engine" not in result.stdout
+
+    missing = work.target("arc-older", "1.0.18", files=include)
+    result = work.launcher(root, missing, "--conventions-source", ARC_URL, "--fetch-engine")
+    assert result.returncode == 1
+    assert "arc-conventions 1.0.18 is not installed" in result.stderr
+    assert "--fetch-engine is not available" in result.stderr
+    assert work.network_commands() == []
+
+
+def test_configured_root_of_the_other_distribution(work):
+    arc = work.base / "opt" / "arc-conventions"
+    add_release(arc, "9.8.0", ARC)
+    env = {"PSC_CONVENTIONS_ROOT": str(arc)}
+    declared = work.target(
+        "arc", "9.8.0", files={".gitlab-ci.yml": f"include:\n- project: {ARC['engine_repo']}\n"}
+    )
+    result = work.cli(declared, "--policy-only", **env)
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert f"source={ARC_URL} " in _selection(result)
+
+    own = work.target("own", "9.8.0")
+    missing = work.cli(own, "--policy-only", "--conventions-version", "9.8.0", **env)
+    assert missing.returncode == 1
+    assert "not of hamanpaul/paulsha-conventions" in missing.stderr
+    assert "installed: none" in missing.stdout and str(arc) not in missing.stdout
+    add_release(work.share / "paulsha-conventions", "9.8.0")
+    found = work.cli(own, "--policy-only", "--conventions-version", "9.8.0", **env)
+    assert found.returncode == 0, found.stdout + found.stderr
+    assert f"source={URL} " in _selection(found)
 
 
 def test_explicit_source_by_installed_name_runs_that_distribution(deployed):
@@ -257,6 +421,33 @@ def test_unadopted_repository_needs_an_explicit_version(deployed):
         assert "pass --conventions-version X.Y.Z" in result.stderr
         assert "9.8.0, 9.8.1" in result.stderr
         assert "PASS" not in result.stdout
+
+
+def test_subdirectory_of_an_adopted_repository_is_not_unadopted(deployed):
+    work, root = deployed
+    repo = work.target("mono", "9.8.0", files={"svc/README.md": "# svc\n", "svc/VERSION": "9.8.0\n"})
+    for args in ((), ("--conventions-version", "9.8.1")):
+        for run in (work.launcher(root, repo / "svc", "--policy-only", *args), work.cli(repo / "svc", "--policy-only", *args)):
+            assert run.returncode != 0
+            assert f"only a subdirectory of the repository {repo}" in run.stderr
+            assert "PASS" not in run.stdout
+
+    # A subdirectory with its own manifest is a target of its own, as before.
+    (repo / "pkg").mkdir()
+    for name in (".project-policy.yml", "README.md", "VERSION"):
+        shutil.copy(repo / name, repo / "pkg" / name)
+    result = work.launcher(root, repo / "pkg", "--policy-only")
+    assert "version=9.8.0 (.project-policy.yml policy_version)" in _selection(result)
+
+
+def test_empty_project_config_is_refused(deployed):
+    work, root = deployed
+    for repo in (work.target("empty-bare", None), work.target("empty-adopted", "9.8.0")):
+        args = ("--policy-only", "--conventions-version", "9.8.0", "--project-config=")
+        for result in (work.launcher(root, repo, *args), work.cli(repo, *args)):
+            assert result.returncode == 2
+            assert "--project-config: needs a path" in result.stderr
+            assert "PASS" not in result.stdout
 
 
 def test_unadopted_repository_runs_with_the_builtin_config(deployed):
@@ -491,6 +682,93 @@ def test_workflow_pinned_engine_passes_its_own_version_gate(work):
     assert requested.returncode == 1
     assert "is version 9.8.0, not the requested 9.8.5" in requested.stdout
     assert "policy:" not in requested.stdout
+
+
+def _workflow_target(work, name, pin, ref):
+    return work.target(
+        name,
+        pin,
+        manifest=f"conventions_engine:\n  repo: {UPSTREAM['engine_repo']}\n",
+        files={".github/workflows/policy-check.yml": _workflow(UPSTREAM["engine_repo"], ref)},
+    )
+
+
+def test_explicit_choice_is_not_stuck_with_an_unusable_workflow_pin(work):
+    commits = work.engine_remote("9.8.0", "9.8.1")
+    tag = _workflow_target(work, "tag", "9.8.1", "v9.8.1")
+    skewed = _workflow_target(work, "skewed", "9.8.1", commits["9.8.0"])
+    version = ("--conventions-version", "9.8.1")
+
+    for repo, reason in (
+        (tag, "expected exactly one pinned remote policy workflow"),
+        (skewed, "is version 9.8.0, not the requested 9.8.1"),
+    ):
+        # The plain run still fails instead of looking elsewhere.
+        assert work.cli(repo, "--policy-only").returncode == 1
+        refused = work.cli(repo, "--policy-only", *version)
+        assert refused.returncode == 1
+        assert "9.8.1 is not installed" in refused.stdout and reason in refused.stdout
+        for args in (("--fetch-engine",), ("--fetch-engine", *version), ("--fetch-engine", "--offline", *version)):
+            fetched = work.cli(repo, "--policy-only", *args)
+            assert fetched.returncode == 0, fetched.stdout + fetched.stderr
+            assert f"artifact=cache@{commits['9.8.1']}" in _selection(fetched)
+            assert _last(fetched) == "PREFLIGHT PASS"
+
+
+def test_explicit_choice_prefers_an_installed_release_over_the_workflow_pin(work):
+    commits = work.engine_remote("9.8.0")
+    add_release(work.share / "paulsha-conventions", "9.8.0")
+    repo = _workflow_target(work, "sha", "9.8.0", commits["9.8.0"])
+    for args in ((), ("--offline",), ("--fetch-engine",)):
+        result = work.cli(repo, "--policy-only", "--conventions-version", "9.8.0", *args)
+        assert result.returncode == 0, result.stdout + result.stderr
+        assert "artifact=installed-bundle v9.8.0@" in _selection(result)
+    assert work.network_commands() == []
+
+    # Not installed: the pinned commit is that version, so it serves the request.
+    shutil.rmtree(work.share / "paulsha-conventions")
+    result = work.cli(repo, "--policy-only", "--conventions-version", "9.8.0")
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert f"artifact=cache@{commits['9.8.0']}" in _selection(result)
+
+
+def test_parallel_first_fetches_share_one_cache(work):
+    commits = work.engine_remote("9.8.0")
+    repos = [work.target(f"parallel-{number}", "9.8.0") for number in range(4)]
+    with ThreadPoolExecutor(len(repos)) as pool:
+        results = list(
+            pool.map(lambda repo: work.cli(repo, "--fetch-engine", "--policy-only"), repos)
+        )
+    for result in results:
+        assert result.returncode == 0, result.stdout + result.stderr
+        assert f"artifact=cache@{commits['9.8.0']}" in _selection(result)
+
+
+@pytest.mark.parametrize("intact", [True, False])
+def test_cache_published_by_another_process_is_verified_before_use(work, monkeypatch, intact):
+    commit = work.engine_remote("9.8.0")["9.8.0"]
+    monkeypatch.setenv("HOME", str(work.home))
+    cache = work.base / "cache"
+    rename = preflight.os.replace
+
+    def lose_the_race(source, artifact):
+        shutil.copytree(source, artifact)
+        if not intact:
+            (artifact / "repo" / "VERSION").write_text("changed\n")
+        rename(source, artifact)
+
+    monkeypatch.setattr(preflight.os, "replace", lose_the_race)
+    arguments = (cache, UPSTREAM["engine_repo"], commit, URL)
+    if intact:
+        checkout = preflight._populate_cache(*arguments)
+        assert (checkout / "VERSION").read_text() == "9.8.0\n"
+        # The same for one that appeared before this process started fetching.
+        assert preflight._populate_cache(*arguments) == checkout
+    else:
+        with pytest.raises(preflight.PreflightGateError, match="failed verification"):
+            preflight._populate_cache(*arguments)
+        with pytest.raises(preflight.PreflightGateError, match="invalid cache artifact"):
+            preflight._populate_cache(*arguments)
 
 
 # --- the skill in a source checkout --------------------------------------------------

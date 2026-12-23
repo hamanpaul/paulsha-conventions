@@ -386,7 +386,7 @@ repository decides, as before.
 | Option | Effect |
 |---|---|
 | `--conventions-version X.Y.Z` | Exact engine version for this run only. Order: this option, then the manifest's `policy_version`, then an error; the active release is never a default. |
-| `--conventions-source SOURCE` | Distribution to use: installed distribution name, `owner/repo`, or https URL. It may not contradict what the repository declares. |
+| `--conventions-source SOURCE` | Distribution to use: installed distribution name, `owner/repo`, or https URL. If the repository declares sources, it must name one of them; that also settles a conflict between them. |
 | `--fetch-engine` | If the version is not installed, allow a verified source checkout of its release tag. With `--offline`, use only an earlier such checkout. |
 | `--project-config PATH` | Manifest for a repository that has none. An error if it has one. |
 
@@ -394,15 +394,17 @@ repository decides, as before.
   with `PREFLIGHT PASS (override: X; repo pins Y)`, so it cannot be mistaken for
   the pinned gate.
 - The source is detected from `conventions_engine.repo`, a workflow that uses
-  `.github/workflows/reusable-policy-check.yml`, or a GitLab
-  `include: project: <group>/<name>-conventions`. Another installed distribution
-  is run through its own launcher; conflicting or uninstalled sources are errors.
-  A declaration in the target repository never causes a download by itself.
+  `.github/workflows/reusable-policy-check.yml`, or a GitLab `include` of a
+  project called `paulsha-conventions`, `arc-conventions`, or like an installed
+  distribution; other `*-conventions` projects are ignored. Another installed
+  distribution is run through its own launcher; conflicting, unclear (such as an
+  include path with a CI variable), or uninstalled sources are errors. A
+  declaration in the target repository never causes a download by itself.
 - Every run prints one `selection:` line with the source, exact version, artifact
   (installed bundle, source checkout, cache, or pip), and why each was chosen.
 
 A repository that has not adopted conventions can be checked without adding any
-file to it:
+file to it. Point `--repo` at its root; a subdirectory is refused:
 
 ```bash
 # built-in minimal config (flat profile), policy rules only
@@ -1053,20 +1055,23 @@ policy-preflight \
 | 選項 | 作用 |
 |---|---|
 | `--conventions-version X.Y.Z` | 只對該次執行指定精確引擎版本。順序：本選項、manifest 的 `policy_version`、報錯；active release 不會被當成預設。 |
-| `--conventions-source SOURCE` | 指定 distribution：已安裝的 distribution 名稱、`owner/repo` 或 https URL。不得與 repo 的宣告矛盾。 |
+| `--conventions-source SOURCE` | 指定 distribution：已安裝的 distribution 名稱、`owner/repo` 或 https URL。repo 有宣告來源時須為其中之一；宣告互相衝突時亦以此擇一。 |
 | `--fetch-engine` | 該版本未安裝時，允許使用其 release tag 的驗證後 source checkout。搭配 `--offline` 時只用先前取得的 checkout。 |
 | `--project-config PATH` | 給沒有 manifest 的 repo 使用的外部 manifest。repo 已有 manifest 時為錯誤。 |
 
 - 指定版本與 pin 不同時不改動任何檔案，通過時末行為
   `PREFLIGHT PASS (override: X; repo pins Y)`，不會與 pin 版本的 gate 混淆。
 - 來源由 `conventions_engine.repo`、workflow 對
-  `.github/workflows/reusable-policy-check.yml` 的引用，或 GitLab `include: project: <group>/<name>-conventions` 識別。來源是另一個已安裝的
-  distribution 時，交由它自己的 launcher 執行；宣告互相衝突或未安裝時報錯。目標
-  repo 的宣告本身不會觸發下載。
+  `.github/workflows/reusable-policy-check.yml` 的引用，或 GitLab `include` 的專案
+  （名稱為 `paulsha-conventions`、`arc-conventions` 或與已安裝的 distribution 同名）
+  識別；其他 `*-conventions` 專案不列入。來源是另一個已安裝的 distribution 時，交由
+  它自己的 launcher 執行；宣告互相衝突、無法判定（例如 include 路徑含 CI 變數）或未
+  安裝時報錯。目標 repo 的宣告本身不會觸發下載。
 - 每次執行印一行 `selection:`，列出來源、精確版本、artifact（installed bundle、
   source checkout、cache 或 pip）與各自的選擇依據。
 
-尚未導入 conventions 的 repo 也能檢查，不需在其中加入任何檔案：
+尚未導入 conventions 的 repo 也能檢查，不需在其中加入任何檔案。`--repo` 須指向
+repo 根目錄，子目錄會被拒絕：
 
 ```bash
 # 內建最小設定（flat profile），只跑 policy 規則
